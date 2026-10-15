@@ -28,6 +28,8 @@ import org.opensearch.commons.alerting.model.action.PerExecutionActionScope
 import org.opensearch.core.rest.RestStatus
 import org.opensearch.script.Script
 import org.opensearch.test.OpenSearchTestCase
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
@@ -2860,6 +2862,140 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
                 assertFalse(messageContent.contains(it))
             }
         }
+    }
+
+    fun `test doc id containing pipe resolves sample docs from the monitored index`() {
+        // A second index, not covered by the monitor, with a doc whose id is "x"
+        val otherIndex = createTestIndex("other-${randomAlphaOfLength(6).lowercase(Locale.ROOT)}")
+        indexDoc(otherIndex, "x", """{ "message" : "other-index-doc" }""")
+
+        // Monitored index; the doc id contains '|' followed by the other index's name
+        val testIndex = createTestIndex()
+        val docId = "x|$otherIndex"
+        val testDoc = """{
+            "message" : "monitored-index-doc",
+            "test_field" : "us-west-2"
+            }"""
+
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", fields = listOf(), name = "3")
+        val docLevelInput = DocLevelMonitorInput("description", listOf(testIndex), listOf(docQuery))
+
+        // Printing sample_documents forces the fan-out to fetch doc sources via multiGet
+        val messageSource = "{{#ctx.alerts}}{{#sample_documents}}" +
+            "Index: {{_index}} Message: {{_source.message}}\n" +
+            "{{/sample_documents}}{{/ctx.alerts}}"
+        val action = randomAction(
+            name = "action1",
+            template = randomTemplateScript("subject"),
+            destinationId = createDestination().id
+        ).copy(messageTemplate = randomTemplateScript(messageSource))
+
+        val monitor = createMonitor(
+            randomDocumentLevelMonitor(
+                inputs = listOf(docLevelInput),
+                triggers = listOf(randomDocumentLevelTrigger(condition = ALWAYS_RUN, actions = listOf(action)))
+            )
+        )
+
+        // Index after createMonitor: a new monitor only processes docs indexed after it was created.
+        // '|' is not a legal URI path char for the REST client, so percent-encode it; the server decodes it back
+        indexDoc(testIndex, URLEncoder.encode(docId, StandardCharsets.UTF_8), testDoc)
+
+        val output = entityAsMap(executeMonitor(monitor.id))
+
+        // Finding must point at the monitored index and keep the full doc id
+        val findings = searchFindings(monitor)
+        assertEquals("Findings saved for test monitor", 1, findings.size)
+        assertEquals("Finding index must be the monitored index", testIndex, findings[0].index)
+        assertTrue("Finding must keep the full doc id", findings[0].relatedDocIds.contains(docId))
+
+        // Sample docs should come from the monitored index only
+        val actionResults =
+            output.objectMap("trigger_results").values.first().objectMap("action_results").values.first().values
+        @Suppress("UNCHECKED_CAST")
+        val message = ((actionResults.first() as Map<String, Any>)["output"] as Map<String, Any>)["message"] as String
+        assertTrue("Expected the monitored doc in sample docs", message.contains("monitored-index-doc"))
+        assertTrue(
+            "Sample doc must come from the monitored index, got: $message",
+            message.contains("Index: $testIndex Message: monitored-index-doc")
+        )
+        assertFalse("Sample docs should not include docs from other indices", message.contains("other-index-doc"))
+        assertFalse("Sample docs should not reference other indices", message.contains("Index: $otherIndex"))
+    }
+
+    fun `test same doc id in two monitored indices resolves each sample doc from its own index`() {
+        val suffix = randomAlphaOfLength(6).lowercase(Locale.ROOT)
+        val indexA = createTestIndex("dup-a-$suffix")
+        val indexB = createTestIndex("dup-b-$suffix")
+        val docId = "dup"
+
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", fields = listOf(), name = "3")
+        val docLevelInput = DocLevelMonitorInput(
+            "description", listOf(indexA, indexB),
+            listOf(docQuery)
+        )
+
+        val messageSource = "{{#ctx.alerts}}{{#sample_documents}}" +
+            "Index: {{_index}} Message: {{_source.message}}\n" +
+            "{{/sample_documents}}{{/ctx.alerts}}"
+
+        val action = randomAction(
+            name = "action1",
+            template = randomTemplateScript("subject"),
+            destinationId = createDestination().id
+        ).copy(messageTemplate = randomTemplateScript(messageSource))
+
+        val monitor = createMonitor(
+            randomDocumentLevelMonitor(
+                inputs = listOf(docLevelInput),
+                triggers = listOf(randomDocumentLevelTrigger(condition = ALWAYS_RUN, actions = listOf(action)))
+            )
+        )
+
+        // Same _id in both indices, different content; indexed after createMonitor so the monitor picks them up
+        indexDoc(indexA, docId, """{ "message" : "doc-in-index-a", "test_field" : "us-west-2" }""")
+        indexDoc(indexB, docId, """{ "message" : "doc-in-index-b", "test_field" : "us-west-2" }""")
+
+        val output = entityAsMap(executeMonitor(monitor.id))
+
+        // One finding per (doc id, index)
+        val findings = searchFindings(monitor)
+        assertEquals("Findings saved for test monitor", 2, findings.size)
+        assertEquals(
+            "Each index gets its own finding",
+            setOf(indexA, indexB),
+            findings.map { it.index }.toSet()
+        )
+        findings.forEach {
+            assertTrue("Finding must keep the doc id", it.relatedDocIds.contains(docId))
+        }
+
+        // Collect messages from every action result in case the action runs per alert
+        @Suppress("UNCHECKED_CAST")
+        val message = output.objectMap("trigger_results").values.first()
+            .objectMap("action_results").values
+            .flatMap { it.values }
+            .joinToString("\n") { result ->
+                ((result as Map<String, Any>)["output"] as Map<String, Any>)["message"] as String
+            }
+
+        // Each sample doc must be paired with its own index; a mapping keyed only on doc id would mix them up
+        assertTrue(
+            "Sample doc from index A",
+            message.contains("Index: $indexA Message: doc-in-index-a")
+        )
+        assertTrue(
+            "Sample doc from index B",
+            message.contains("Index: $indexB Message: doc-in-index-b")
+        )
+        assertFalse(
+            "Index A must not show index B's doc",
+            message.contains("Index: $indexA Message: doc-in-index-b")
+        )
+        assertFalse(
+            "Index B must not show index A's doc",
+            message.contains("Index: $indexB Message: doc-in-index-a")
+        )
     }
 
     fun `test document-level monitor fanout which generates alerts and findings`() {
