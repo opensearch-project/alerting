@@ -81,7 +81,7 @@ class DataObjectStashTests : OpenSearchTestCase() {
         assertOwnContextsKept(observed)
     }
 
-    fun `test putDataObjectStashed with a caller context dispatches with the caller's persistent headers and leaves both threads as they were`() {
+    fun `test putDataObjectStashed with a caller dispatches with its persistent headers and restores both threads`() {
         val caller = threadContext.stashContext().use {
             threadContext.putPersistent(CALLER, "alice")
             threadContext.putTransient(TRANSIENT, "caller transient")

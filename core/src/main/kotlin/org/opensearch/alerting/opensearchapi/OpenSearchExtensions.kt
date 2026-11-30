@@ -261,7 +261,9 @@ abstract class OwnContextElement(
  * Runs [block] under [element], and puts the current thread back to the caller's context when the block returns.
  */
 suspend fun <T> withOwnContextElement(element: OwnContextElement, block: suspend CoroutineScope.() -> T): T {
-    val outer = coroutineContext.fold<OwnContextElement?>(null) { found, e -> if (e.key == element.key && e is OwnContextElement) e else found }
+    val outer = coroutineContext.fold<OwnContextElement?>(null) { found, e ->
+        if (e.key == element.key && e is OwnContextElement) e else found
+    }
     try {
         return withContext(element) { block() }
     } finally {

@@ -119,7 +119,8 @@ class MonitorRunnerActionContextTests : OpenSearchTestCase() {
                 starter.set(state())
 
                 val lookup = Thread {
-                    pending.poll(10, TimeUnit.SECONDS)!!.onResponse(GetNotificationConfigResponse(NotificationConfigSearchResult(channel())))
+                    val listener = pending.poll(10, TimeUnit.SECONDS)!!
+                    listener.onResponse(GetNotificationConfigResponse(NotificationConfigSearchResult(channel())))
                     lookupResponder.set(state())
                 }
                 lookup.start()

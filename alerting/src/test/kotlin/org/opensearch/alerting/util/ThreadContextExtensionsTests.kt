@@ -175,7 +175,11 @@ class ThreadContextExtensionsTests : OpenSearchTestCase() {
             responder.join()
         }
 
-        assertEquals("the block must not see the caller's transients, then the prepared headers each time", listOf(null, "prepared", "prepared"), seen)
+        assertEquals(
+            "the block must not see the caller's transients, then the prepared headers each time",
+            listOf(null, "prepared", "prepared"),
+            seen
+        )
         assertNull("the code after the block ran with the prepared headers", afterBlock.get())
         assertNull("the starting thread kept the prepared headers", seenByStarter.get())
         assertEquals("the starting thread must get its own context back", "own", threadContext.getTransient<Any>(TRANSIENT))
