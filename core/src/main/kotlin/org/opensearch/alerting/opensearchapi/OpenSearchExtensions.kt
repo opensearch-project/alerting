@@ -33,6 +33,7 @@ import org.opensearch.index.query.QueryBuilders
 import org.opensearch.search.builder.SearchSourceBuilder
 import org.opensearch.transport.client.OpenSearchClient
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -186,55 +187,119 @@ suspend fun <T> PPLPluginInterface.suspendUntil(block: PPLPluginInterface.(Actio
     }
 
 /**
- * Runs a coroutine with the given roles and user info injected into the thread context.
+ * A [ThreadContextElement] that changes the OpenSearch thread context while a coroutine runs on a thread, and puts the
+ * thread's own context back when the coroutine leaves it.
  *
- * Each time the coroutine is dispatched onto a thread, the element saves that thread's own context, injects the roles
- * and user info, and puts the saved context back when the coroutine suspends or completes. Use it through
- * [withClosableContext], which also restores the caller's context once the block returns.
+ * With kotlinx-coroutines 1.1.1, a [withContext] call on the same dispatcher can resume its caller inside the frame that
+ * ran the block, so the element is not restored until the caller next suspends. [withOwnContextElement] therefore also
+ * restores the thread's own context when the block returns, and gives an outer block of the same kind its context back.
+ * Changes the block makes to the thread context are lost at each suspension. Do not nest elements of different
+ * subclasses: 1.1.1 restores them in the order it applied them.
+ */
+abstract class OwnContextElement(
+    private val threadContext: ThreadContext,
+    private val preserveResponseHeaders: Boolean = false
+) : ThreadContextElement<ThreadContext.StoredContext> {
+
+    /** The context this element replaced on a thread, and how many more times it is applied there, for a child coroutine. */
+    private class Applied(var own: ThreadContext.StoredContext, var depth: Int = 0)
+
+    // Empty once the thread has its own context back
+    private val applied = ThreadLocal<Applied?>()
+
+    /** Changes the context of the current thread for the coroutine. */
+    protected abstract fun applyToThread()
+
+    override fun updateThreadContext(context: CoroutineContext): ThreadContext.StoredContext {
+        val current = applied.get()
+        if (current != null) {
+            // A child coroutine on the same thread inherits this element; the thread already holds its context
+            current.depth++
+            return current.own
+        }
+        val saved = threadContext.newStoredContext(preserveResponseHeaders)
+        applied.set(Applied(saved))
+        applyToThread()
+        return saved
+    }
+
+    override fun restoreThreadContext(context: CoroutineContext, oldState: ThreadContext.StoredContext) {
+        // Empty when the block already returned on this thread and put the context back itself
+        val current = applied.get() ?: return
+        if (current.depth > 0) {
+            current.depth--
+            return
+        }
+        applied.remove()
+        current.own.restore()
+    }
+
+    /**
+     * Puts the current thread back to what the caller of the block expects, if this element is still applied here.
+     *
+     * @param outer the element of the same kind that the caller runs under, if any
+     */
+    internal fun exitOnCurrentThread(outer: OwnContextElement?) {
+        val current = applied.get() ?: return
+        applied.remove()
+        if (outer == null) {
+            current.own.restore()
+        } else {
+            // The caller runs under the outer element, which now owns this thread's own context and puts it back
+            outer.takeOver(current.own)
+        }
+    }
+
+    private fun takeOver(own: ThreadContext.StoredContext) {
+        val current = applied.get()
+        if (current == null) applied.set(Applied(own)) else current.own = own
+        // Start from the thread's own context: applying on top of the inner element's context would keep its values,
+        // because the injection skips values that are already set
+        own.restore()
+        applyToThread()
+    }
+}
+
+/**
+ * Runs [block] under [element], and puts the current thread back to the caller's context when the block returns.
+ */
+suspend fun <T> withOwnContextElement(element: OwnContextElement, block: suspend CoroutineScope.() -> T): T {
+    val outer = coroutineContext.fold<OwnContextElement?>(null) { found, e ->
+        if (e.key == element.key && e is OwnContextElement) e else found
+    }
+    try {
+        return withContext(element) { block() }
+    } finally {
+        element.exitOnCurrentThread(outer)
+    }
+}
+
+/**
+ * Runs a coroutine with the roles and the user info of a monitor, workflow or user injected into the thread context.
  */
 class InjectorContextElement(
     id: String,
     settings: Settings,
-    internal val threadContext: ThreadContext,
+    threadContext: ThreadContext,
     private val roles: List<String>?,
     private val user: User? = null
-) : ThreadContextElement<ThreadContext.StoredContext> {
+) : OwnContextElement(threadContext, preserveResponseHeaders = true) {
 
     companion object Key : CoroutineContext.Key<InjectorContextElement>
     override val key: CoroutineContext.Key<*>
         get() = Key
 
-    // Used only to inject; the context InjectSecurity captures when it is created is never restored.
     private val rolesInjectorHelper = InjectSecurity(id, settings, threadContext)
 
-    override fun updateThreadContext(context: CoroutineContext): ThreadContext.StoredContext {
-        val threadOwnContext = threadContext.newStoredContext(true)
+    override fun applyToThread() {
         rolesInjectorHelper.injectRoles(roles)
         // This is from where plugins extract backend roles. It should be passed when calling APIs of other plugins
         rolesInjectorHelper.injectUserInfo(user)
-        return threadOwnContext
-    }
-
-    override fun restoreThreadContext(context: CoroutineContext, oldState: ThreadContext.StoredContext) {
-        oldState.restore()
     }
 }
 
-/**
- * Runs [block] with [context] and then restores the caller's context.
- *
- * The restore is needed because `withContext` without a dispatcher change starts the block undispatched: when the
- * block resumes on another thread and finishes there, the caller's code continues on that thread while the element's
- * injected values are still in place.
- */
+/** Runs [block] under [context], as [withOwnContextElement] does. */
 suspend fun <T> withClosableContext(
     context: InjectorContextElement,
     block: suspend CoroutineScope.() -> T
-): T {
-    val callerContext = context.threadContext.newStoredContext(true)
-    try {
-        return withContext(context) { block() }
-    } finally {
-        callerContext.restore()
-    }
-}
+): T = withOwnContextElement(context, block)
