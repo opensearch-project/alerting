@@ -41,7 +41,9 @@ import org.opensearch.cluster.node.DiscoveryNodes
 import org.opensearch.cluster.routing.IndexRoutingTable
 import org.opensearch.cluster.routing.RoutingTable
 import org.opensearch.cluster.service.ClusterService
+import org.opensearch.common.settings.Settings
 import org.opensearch.common.unit.TimeValue
+import org.opensearch.common.util.concurrent.ThreadContext
 import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.commons.alerting.model.Monitor
 import org.opensearch.commons.alerting.model.ScheduledJob
@@ -62,6 +64,7 @@ import org.opensearch.search.SearchHits
 import org.opensearch.search.sort.FieldSortBuilder
 import org.opensearch.search.sort.SortOrder
 import org.opensearch.test.OpenSearchTestCase
+import org.opensearch.threadpool.ThreadPool
 import org.opensearch.transport.client.Client
 import java.time.Instant
 import org.mockito.Mockito.`when` as whenever
@@ -80,6 +83,10 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
     private lateinit var clusterService: ClusterService
     private lateinit var lockService: LockService
     private lateinit var monitor: Monitor
+    private lateinit var threadContext: ThreadContext
+
+    /** The caller's user header as seen when each task write was dispatched; null means it had been stashed. */
+    private val userSeenAtTaskWrite = mutableListOf<String?>()
 
     private val searchRequests = mutableListOf<SearchRequest>()
     private val getRequests = mutableListOf<GetRequest>()
@@ -130,6 +137,11 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         client = Mockito.mock(Client::class.java)
         clusterService = Mockito.mock(ClusterService::class.java)
         monitor = randomQueryLevelMonitor().copy(id = JOB_ID)
+        threadContext = ThreadContext(Settings.EMPTY)
+        val threadPool = Mockito.mock(ThreadPool::class.java)
+        whenever(threadPool.threadContext).thenReturn(threadContext)
+        whenever(client.threadPool()).thenReturn(threadPool)
+        userSeenAtTaskWrite.clear()
 
         searchRequests.clear()
         getRequests.clear()
@@ -185,6 +197,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         whenever(client.index(Mockito.any(IndexRequest::class.java), Mockito.any())).thenAnswer { invocation ->
             val request = invocation.arguments[0] as IndexRequest
             indexRequests.add(request)
+            if (request.index() == AlertCleanupService.CLEANUP_TASK_INDEX) userSeenAtTaskWrite.add(threadContext.getHeader(USER_HEADER))
             @Suppress("UNCHECKED_CAST")
             val listener = invocation.arguments[1] as ActionListener<IndexResponse>
             val failure = cursorWriteFailure
@@ -285,6 +298,23 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         runBlocking { AlertCleanupService.recordMonitorCleanupTask(monitor, survivingTriggerIds = emptyList(), jobDeleted = true) }
 
         assertTrue(taskDeletes.isEmpty())
+    }
+
+    fun `test the task is written as the plugin, not as the user who deleted the monitor`() {
+        // The delete API restores the caller's context before deleting, and a user with an alerting_full_access-style
+        // role can neither count the alert index nor write the task index. Recorded as that user, the task is silently
+        // dropped and a monitor with custom alert indices keeps its alerts ACTIVE forever.
+        searchResponses.add(countResponse(5L))
+        threadContext.putHeader(USER_HEADER, "alerting-full-access-user")
+
+        runBlocking { AlertCleanupService.recordMonitorCleanupTask(monitor, survivingTriggerIds = emptyList(), jobDeleted = true) }
+
+        assertEquals("The task write must be dispatched with the caller stashed", listOf<String?>(null), userSeenAtTaskWrite)
+        assertEquals(
+            "The caller's context must be back once the call returns",
+            "alerting-full-access-user",
+            threadContext.getHeader(USER_HEADER)
+        )
     }
 
     fun `test nothing is recorded when multi-tenancy is enabled`() {
@@ -691,6 +721,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
 
     companion object {
         private const val JOB_ID = "monitor-1"
+        private const val USER_HEADER = "test_user"
         private const val SEQ_NO = 7L
         private const val PRIMARY_TERM = 3L
         private val TASK_ID = AlertCleanupTask.taskId(JOB_ID, CleanupScope.MONITOR)

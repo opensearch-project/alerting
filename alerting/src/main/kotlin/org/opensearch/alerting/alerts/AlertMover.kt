@@ -14,7 +14,7 @@ import org.opensearch.action.index.IndexRequest
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
 import org.opensearch.alerting.cleanup.AlertCleanupTask
-import org.opensearch.alerting.opensearchapi.suspendUntil
+import org.opensearch.alerting.util.suspendUntilStashed
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
 import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.common.xcontent.XContentHelper
@@ -127,7 +127,7 @@ class AlertMover {
                 val activeAlertsRequest = SearchRequest(task.alertIndex)
                     .routing(task.jobId)
                     .source(activeAlertsQuery)
-                val response: SearchResponse = client.suspendUntil { search(activeAlertsRequest, it) }
+                val response: SearchResponse = client.suspendUntilStashed { search(activeAlertsRequest, it) }
 
                 if (remainingAtStart < 0) remainingAtStart = response.hits.totalHits?.value ?: 0L
 
@@ -170,7 +170,7 @@ class AlertMover {
                         .id(hit.id)
                 }
                 if (indexRequests.isEmpty()) continue
-                val copyResponse: BulkResponse = client.suspendUntil { bulk(BulkRequest().add(indexRequests), it) }
+                val copyResponse: BulkResponse = client.suspendUntilStashed { bulk(BulkRequest().add(indexRequests), it) }
                 recordFailures(copyResponse, "copy")
 
                 val deleteRequests = copyResponse.items.filterNot { it.isFailed }.map {
@@ -181,7 +181,7 @@ class AlertMover {
                 }
                 if (deleteRequests.isEmpty()) continue
 
-                val deleteResponse: BulkResponse = client.suspendUntil { bulk(BulkRequest().add(deleteRequests), it) }
+                val deleteResponse: BulkResponse = client.suspendUntilStashed { bulk(BulkRequest().add(deleteRequests), it) }
                 recordFailures(deleteResponse, "delete")
                 movedCount += deleteResponse.items.count { !it.isFailed }
             }

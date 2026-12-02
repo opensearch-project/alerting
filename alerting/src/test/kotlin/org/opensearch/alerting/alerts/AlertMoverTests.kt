@@ -23,6 +23,8 @@ import org.opensearch.alerting.cleanup.AlertCleanupTask
 import org.opensearch.alerting.cleanup.CleanupScope
 import org.opensearch.alerting.randomAlert
 import org.opensearch.alerting.randomQueryLevelMonitor
+import org.opensearch.common.settings.Settings
+import org.opensearch.common.util.concurrent.ThreadContext
 import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.core.action.ActionListener
 import org.opensearch.core.common.bytes.BytesArray
@@ -36,6 +38,7 @@ import org.opensearch.search.SearchHits
 import org.opensearch.search.internal.SearchContext
 import org.opensearch.search.sort.FieldSortBuilder
 import org.opensearch.test.OpenSearchTestCase
+import org.opensearch.threadpool.ThreadPool
 import org.opensearch.transport.client.Client
 import org.mockito.Mockito.`when` as whenever
 
@@ -55,6 +58,9 @@ class AlertMoverTests : OpenSearchTestCase() {
     @Before
     fun setup() {
         client = Mockito.mock(Client::class.java)
+        val threadPool = Mockito.mock(ThreadPool::class.java)
+        whenever(threadPool.threadContext).thenReturn(ThreadContext(Settings.EMPTY))
+        whenever(client.threadPool()).thenReturn(threadPool)
         searchRequests.clear()
         bulkRequests.clear()
         searchResponses.clear()

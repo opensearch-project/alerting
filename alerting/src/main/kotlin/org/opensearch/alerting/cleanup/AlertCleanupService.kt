@@ -33,9 +33,9 @@ import org.opensearch.alerting.cleanup.action.AlertCleanupResponse
 import org.opensearch.alerting.core.lock.LockModel
 import org.opensearch.alerting.core.lock.LockService
 import org.opensearch.alerting.opensearchapi.retry
-import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.util.ScheduledJobUtils
+import org.opensearch.alerting.util.suspendUntilStashed
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.Settings
 import org.opensearch.common.unit.TimeValue
@@ -244,7 +244,7 @@ object AlertCleanupService : CoroutineScope {
                 .id(task.taskId)
                 .source(task.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS))
                 .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
-            val response: IndexResponse = client.suspendUntil { index(request, it) }
+            val response: IndexResponse = client.suspendUntilStashed { index(request, it) }
             task.copy(seqNo = response.seqNo, primaryTerm = response.primaryTerm)
         } catch (e: Exception) {
             // The job delete has not happened yet, so failing here leaves the alerts attached to a live job rather
@@ -265,7 +265,7 @@ object AlertCleanupService : CoroutineScope {
             val request = SearchRequest(task.alertIndex)
                 .routing(task.jobId)
                 .source(SearchSourceBuilder.searchSource().query(task.query()).size(0).trackTotalHits(true))
-            val response: SearchResponse = client.suspendUntil { search(request, it) }
+            val response: SearchResponse = client.suspendUntilStashed { search(request, it) }
             response.hits.totalHits?.value ?: 0L
         } catch (e: Exception) {
             if (e is IndexNotFoundException || e.cause is IndexNotFoundException) return 0L
@@ -283,7 +283,7 @@ object AlertCleanupService : CoroutineScope {
 
         try {
             for (delegate in input.sequence.delegates) {
-                val getResponse: GetResponse = client.suspendUntil {
+                val getResponse: GetResponse = client.suspendUntilStashed {
                     get(GetRequest(ScheduledJob.SCHEDULED_JOBS_INDEX, delegate.monitorId), it)
                 }
                 if (getResponse.isExists) {
@@ -375,7 +375,7 @@ object AlertCleanupService : CoroutineScope {
                 // still recovering, and at this call site that is indistinguishable from losing the race. Treating it as
                 // a loss would leave a task that no node is draining until the next resume pass came round.
                 retryPolicy.retry(log) {
-                    client.suspendUntil<Client, LockModel?> { lockService.acquireLockWithId(taskId, it) }
+                    client.suspendUntilStashed<LockModel?> { lockService.acquireLockWithId(taskId, it) }
                 }
             } catch (e: Exception) {
                 // No work is lost: the task document is still there and the next resume pass offers it again.
@@ -396,7 +396,7 @@ object AlertCleanupService : CoroutineScope {
                 UnitOutcome.STOP
             } finally {
                 try {
-                    client.suspendUntil<Client, Boolean> { lockService.release(lock, it) }
+                    client.suspendUntilStashed<Boolean> { lockService.release(lock, it) }
                 } catch (e: Exception) {
                     log.error("Failed to release alert cleanup lock for [$taskId].", e)
                 }
@@ -433,7 +433,7 @@ object AlertCleanupService : CoroutineScope {
      */
     private suspend fun deleteLock(taskId: String) {
         try {
-            client.suspendUntil<Client, Boolean> { lockService.deleteLock(LockModel.generateLockId(taskId), it) }
+            client.suspendUntilStashed<Boolean> { lockService.deleteLock(LockModel.generateLockId(taskId), it) }
         } catch (e: Exception) {
             log.warn("Failed to remove the lock of completed alert cleanup task [$taskId].", e)
         }
@@ -527,7 +527,7 @@ object AlertCleanupService : CoroutineScope {
         // A task recorded for a trigger removal belongs to a job that is expected to still exist.
         if (!task.jobDeleted) return TaskApplicability.DRAIN
         return try {
-            val response: GetResponse = client.suspendUntil {
+            val response: GetResponse = client.suspendUntilStashed {
                 get(GetRequest(ScheduledJob.SCHEDULED_JOBS_INDEX, task.jobId), it)
             }
             if (!response.isExists) return TaskApplicability.DRAIN
@@ -565,7 +565,7 @@ object AlertCleanupService : CoroutineScope {
                 .setIfSeqNo(task.seqNo)
                 .setIfPrimaryTerm(task.primaryTerm)
                 .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
-            client.suspendUntil<Client, IndexResponse> { index(request, it) }
+            client.suspendUntilStashed<IndexResponse> { index(request, it) }
             true
         } catch (e: VersionConflictEngineException) {
             // Another node took the task over and has already moved the cursor. Its copy wins; a stale cursor written
@@ -653,7 +653,7 @@ object AlertCleanupService : CoroutineScope {
                     .size(MAX_TASKS_PER_RESUME)
                     .fetchSource(false)
             )
-            val response: SearchResponse = client.suspendUntil { search(request, it) }
+            val response: SearchResponse = client.suspendUntilStashed { search(request, it) }
             response.hits.hits
         } catch (e: Exception) {
             log.error("Failed to list outstanding alert cleanup tasks.", e)
@@ -714,7 +714,7 @@ object AlertCleanupService : CoroutineScope {
 
     private suspend fun findTask(taskId: String): AlertCleanupTask? {
         return try {
-            val response: GetResponse = client.suspendUntil { get(GetRequest(CLEANUP_TASK_INDEX, taskId), it) }
+            val response: GetResponse = client.suspendUntilStashed { get(GetRequest(CLEANUP_TASK_INDEX, taskId), it) }
             if (!response.isExists) return null
             val xcp = XContentType.JSON.xContent()
                 .createParser(xContentRegistry, LoggingDeprecationHandler.INSTANCE, response.sourceAsString)
@@ -741,7 +741,7 @@ object AlertCleanupService : CoroutineScope {
                 .setIfSeqNo(task.seqNo)
                 .setIfPrimaryTerm(task.primaryTerm)
                 .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
-            client.suspendUntil<Client, DeleteResponse> { delete(request, it) }
+            client.suspendUntilStashed<DeleteResponse> { delete(request, it) }
             log.info("Alert cleanup task [${task.taskId}] is complete and has been removed.")
             UnitOutcome.COMPLETED
         } catch (e: VersionConflictEngineException) {
@@ -760,7 +760,7 @@ object AlertCleanupService : CoroutineScope {
             val request = CreateIndexRequest(CLEANUP_TASK_INDEX)
                 .mapping(cleanupTaskMapping())
                 .settings(Settings.builder().put("index.hidden", true).build())
-            client.suspendUntil<Client, CreateIndexResponse> { admin().indices().create(request, it) }
+            client.suspendUntilStashed<CreateIndexResponse> { admin().indices().create(request, it) }
         } catch (e: Exception) {
             if (e is ResourceAlreadyExistsException || e.cause is ResourceAlreadyExistsException) return
             throw e
