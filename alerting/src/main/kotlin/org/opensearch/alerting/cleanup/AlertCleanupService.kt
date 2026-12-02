@@ -382,11 +382,11 @@ object AlertCleanupService : CoroutineScope {
                 return
             }
 
-            val keepGoing = try {
+            val outcome = try {
                 runWorkUnit(taskId)
             } catch (e: Exception) {
                 log.error("Alert cleanup work unit for [$taskId] failed.", e)
-                false
+                UnitOutcome.STOP
             } finally {
                 try {
                     client.suspendUntil<Client, Boolean> { lockService.release(lock, it) }
@@ -395,7 +395,40 @@ object AlertCleanupService : CoroutineScope {
                 }
             }
             unitsRun++
-            if (!keepGoing) return
+            when (outcome) {
+                UnitOutcome.CONTINUE -> {}
+                UnitOutcome.STOP -> return
+                UnitOutcome.COMPLETED -> {
+                    deleteLock(taskId)
+                    return
+                }
+            }
+        }
+    }
+
+    /** What [runTask] does after a work unit. */
+    private enum class UnitOutcome {
+        /** There is more to do: take the lock again and run another unit. */
+        CONTINUE,
+
+        /** Stop here and leave the task for a later pass. */
+        STOP,
+
+        /** The task has been removed, so its lock document can go too. */
+        COMPLETED,
+    }
+
+    /**
+     * Removes the lock document of a completed task.
+     *
+     * Releasing only marks a lock as released, so without this every task would leave a permanent document in the lock
+     * index. A failure is harmless: the document is released and simply stays behind.
+     */
+    private suspend fun deleteLock(taskId: String) {
+        try {
+            client.suspendUntil<Client, Boolean> { lockService.deleteLock(LockModel.generateLockId(taskId), it) }
+        } catch (e: Exception) {
+            log.warn("Failed to remove the lock of completed alert cleanup task [$taskId].", e)
         }
     }
 
@@ -424,17 +457,14 @@ object AlertCleanupService : CoroutineScope {
 
     /**
      * One work unit: drain a bounded number of pages, then either persist the advanced cursor or remove the finished
-     * task. Returns true when there is more to do.
+     * task.
      */
-    private suspend fun runWorkUnit(taskId: String): Boolean {
-        val task = findTask(taskId) ?: return false
+    private suspend fun runWorkUnit(taskId: String): UnitOutcome {
+        val task = findTask(taskId) ?: return UnitOutcome.STOP
         when (applicabilityOf(task)) {
-            TaskApplicability.DISCARD -> {
-                deleteTask(taskId)
-                return false
-            }
+            TaskApplicability.DISCARD -> return deleteTask(task)
             // Left in place for a later pass; the lock is released by the caller either way.
-            TaskApplicability.DEFER -> return false
+            TaskApplicability.DEFER -> return UnitOutcome.STOP
             TaskApplicability.DRAIN -> {}
         }
 
@@ -448,21 +478,18 @@ object AlertCleanupService : CoroutineScope {
         }
 
         if (result.finished) {
-            if (result.failure == null) {
-                deleteTask(taskId)
-                return false
-            }
+            if (result.failure == null) return deleteTask(task)
             // Pages remain unmoved. Leave the task in place with its cursor unchanged so that the periodic resume
             // retries the same range rather than skipping it; moving alerts is idempotent, so a retry is safe.
             log.warn("Alert cleanup for [$taskId] reached the end of its range with failures; will retry.", result.failure)
-            return false
+            return UnitOutcome.STOP
         }
 
         val advanced = task.copy(cursor = result.nextCursor!!, movedCount = task.movedCount + result.movedCount)
-        if (!persistCursor(advanced)) return false
+        if (!persistCursor(advanced)) return UnitOutcome.STOP
         // A work unit that failed to move anything is not making progress; hand it to the periodic resume instead of
         // spinning on it while holding the lock.
-        return result.failure == null || result.movedCount > 0
+        return if (result.failure == null || result.movedCount > 0) UnitOutcome.CONTINUE else UnitOutcome.STOP
     }
 
     /** What a drain should do with a task, having checked it against the job it names. */
@@ -650,15 +677,29 @@ object AlertCleanupService : CoroutineScope {
         }
     }
 
-    private suspend fun deleteTask(taskId: String) {
-        try {
-            val request = DeleteRequest(CLEANUP_TASK_INDEX, taskId)
+    /**
+     * Removes [task], guarded on the version it was read at.
+     *
+     * The task id is per job and scope, so a later save of the same job overwrites the document with a new task. An
+     * unguarded delete at the end of the old task's range would remove that newer task, and the alerts it names would
+     * never be moved. A version conflict therefore means there is more work, not a failure.
+     */
+    private suspend fun deleteTask(task: AlertCleanupTask): UnitOutcome {
+        return try {
+            val request = DeleteRequest(CLEANUP_TASK_INDEX, task.taskId)
+                .setIfSeqNo(task.seqNo)
+                .setIfPrimaryTerm(task.primaryTerm)
                 .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             client.suspendUntil<Client, DeleteResponse> { delete(request, it) }
-            log.info("Alert cleanup task [$taskId] is complete and has been removed.")
+            log.info("Alert cleanup task [${task.taskId}] is complete and has been removed.")
+            UnitOutcome.COMPLETED
+        } catch (e: VersionConflictEngineException) {
+            log.info("Alert cleanup task [${task.taskId}] was replaced by a newer task; continuing with it.")
+            UnitOutcome.CONTINUE
         } catch (e: Exception) {
             // A task left behind is re-offered by the periodic resume, finds nothing to move, and is removed then.
-            log.error("Failed to remove completed alert cleanup task [$taskId].", e)
+            log.error("Failed to remove completed alert cleanup task [${task.taskId}].", e)
+            UnitOutcome.STOP
         }
     }
 

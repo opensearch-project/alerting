@@ -103,6 +103,15 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
     /** Served in place of the next reads of the config index, one per entry, so a job's existence cannot be confirmed. */
     private val jobReadFailures = ArrayDeque<Exception>()
 
+    /** Served in place of the next deletes from the cleanup task index, one per entry, for a task that was replaced. */
+    private val taskDeleteFailures = ArrayDeque<Exception>()
+
+    /** Deletes of cleanup tasks, as opposed to deletes of their lock documents. */
+    private val taskDeletes get() = deleteRequests.filter { it.index() == AlertCleanupService.CLEANUP_TASK_INDEX }
+
+    /** Deletes of cleanup lock documents. */
+    private val lockDeletes get() = deleteRequests.filter { it.index() == LockService.LOCK_INDEX_NAME }
+
     /** Cursor writes only; the lock's own documents go through the same client. */
     private val cursorWrites get() = indexRequests.filter { it.index() == AlertCleanupService.CLEANUP_TASK_INDEX }
 
@@ -129,6 +138,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         cursorWriteFailure = null
         lockIndexRouting = null
         lockReadFailures.clear()
+        taskDeleteFailures.clear()
 
         val routingTable = Mockito.mock(RoutingTable::class.java)
         whenever(routingTable.hasIndex(Mockito.anyString())).thenReturn(true)
@@ -185,6 +195,9 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         whenever(client.update(Mockito.any(UpdateRequest::class.java), Mockito.any())).thenAnswer { invocation ->
             val request = invocation.arguments[0] as UpdateRequest
             updateRequests.add(request)
+            // A release rewrites the lock document, so the next acquisition must see it as released.
+            val index: String = request.index()
+            documents[index] = request.doc().source().utf8ToString()
             @Suppress("UNCHECKED_CAST")
             val listener = invocation.arguments[1] as ActionListener<UpdateResponse>
             listener.onResponse(UpdateResponse(SHARD_ID, request.id(), SEQ_NO, PRIMARY_TERM, 2L, DocWriteResponse.Result.UPDATED))
@@ -193,10 +206,14 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
             val request = invocation.arguments[0] as DeleteRequest
             deleteRequests.add(request)
             val index: String = request.index()
-            documents.remove(index)
             @Suppress("UNCHECKED_CAST")
             val listener = invocation.arguments[1] as ActionListener<DeleteResponse>
-            listener.onResponse(DeleteResponse(SHARD_ID, request.id(), SEQ_NO, PRIMARY_TERM, 2L, true))
+            if (index == AlertCleanupService.CLEANUP_TASK_INDEX && taskDeleteFailures.isNotEmpty()) {
+                listener.onFailure(taskDeleteFailures.removeFirst())
+            } else {
+                documents.remove(index)
+                listener.onResponse(DeleteResponse(SHARD_ID, request.id(), SEQ_NO, PRIMARY_TERM, 2L, true))
+            }
         }
 
         lockService = LockService(client, clusterService)
@@ -297,7 +314,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
 
         runBlocking { AlertCleanupService.runTask(TASK_ID) }
 
-        assertEquals(listOf(AlertCleanupService.CLEANUP_TASK_INDEX), deleteRequests.map { it.index() })
+        assertEquals(listOf(TASK_ID), taskDeletes.map { it.id() })
         verify(client, never()).search(Mockito.any(SearchRequest::class.java), Mockito.any())
         verify(client, never()).bulk(Mockito.any(BulkRequest::class.java), Mockito.any())
     }
@@ -311,7 +328,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
 
         runBlocking { AlertCleanupService.runTask(TASK_ID) }
 
-        assertTrue("A task inside the grace period must survive", deleteRequests.none { it.id() == TASK_ID })
+        assertTrue("A task inside the grace period must survive", taskDeletes.isEmpty())
         verify(client, never()).bulk(Mockito.any(BulkRequest::class.java), Mockito.any())
     }
 
@@ -323,7 +340,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
 
         runBlocking { AlertCleanupService.runTask(TASK_ID) }
 
-        assertTrue("An unreadable job must not cost the cleanup task", deleteRequests.none { it.id() == TASK_ID })
+        assertTrue("An unreadable job must not cost the cleanup task", taskDeletes.isEmpty())
         verify(client, never()).bulk(Mockito.any(BulkRequest::class.java), Mockito.any())
     }
 
@@ -333,9 +350,38 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
 
         runBlocking { AlertCleanupService.runTask(TASK_ID) }
 
-        assertEquals(listOf(TASK_ID), deleteRequests.map { it.id() })
+        assertEquals(listOf(TASK_ID), taskDeletes.map { it.id() })
         assertEquals("The lock must be handed back, not left to expire", 1, lockReleases.size)
+        // Releasing only marks the lock released, so a completed task must also remove its lock document.
+        assertEquals(listOf(LockModel.generateLockId(TASK_ID)), lockDeletes.map { it.id() })
         verify(client, never()).bulk(Mockito.any(BulkRequest::class.java), Mockito.any())
+    }
+
+    fun `test a completed task is removed only if it is still the version that was drained`() {
+        documents[AlertCleanupService.CLEANUP_TASK_INDEX] = taskJson(jobDeleted = true)
+        searchResponses.add(emptyPage())
+
+        runBlocking { AlertCleanupService.runTask(TASK_ID) }
+
+        // The task id is per job and scope, so a later save overwrites it with a newer task; an unguarded delete at the
+        // end of the old range would remove that newer task and its alerts would never be moved.
+        val delete = taskDeletes.single()
+        assertEquals(SEQ_NO, delete.ifSeqNo())
+        assertEquals(PRIMARY_TERM, delete.ifPrimaryTerm())
+    }
+
+    fun `test a task replaced during its drain is drained again rather than removed`() {
+        documents[AlertCleanupService.CLEANUP_TASK_INDEX] = taskJson(jobDeleted = true)
+        // The first delete loses to a newer task written over the same id; the second unit drains that task.
+        taskDeleteFailures.add(VersionConflictEngineException(SHARD_ID, TASK_ID, "replaced"))
+        searchResponses.add(emptyPage())
+        searchResponses.add(emptyPage())
+
+        runBlocking { AlertCleanupService.runTask(TASK_ID) }
+
+        assertEquals("The newer task must get its own work unit", 2, lockAttempts.size)
+        assertEquals("Both units drained the task they read", 2, searchRequests.size)
+        assertEquals("Only the newer task's delete succeeded, so only its lock is removed", 1, lockDeletes.size)
     }
 
     fun `test a lock that cannot be read yet is retried rather than treated as a lost race`() {
@@ -350,7 +396,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         runBlocking { AlertCleanupService.runTask(TASK_ID) }
 
         assertEquals("The lock must be asked for again after a retriable failure", 2, lockAttempts.size)
-        assertEquals("The task must be drained by the node that retried", listOf(TASK_ID), deleteRequests.map { it.id() })
+        assertEquals("The task must be drained by the node that retried", listOf(TASK_ID), taskDeletes.map { it.id() })
     }
 
     fun `test the advanced cursor is written back guarded on the version the task was read at`() {
@@ -373,7 +419,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         val lastSeqNoMoved = AlertMover.MAX_PAGES_PER_WORK_UNIT - 1
         assertTrue(source, source.contains("\"cursor\":$lastSeqNoMoved"))
         assertTrue(source, source.contains("\"moved_count\":${AlertMover.MAX_PAGES_PER_WORK_UNIT}"))
-        assertTrue("A task with work left must survive the work unit", deleteRequests.isEmpty())
+        assertTrue("A task with work left must survive the work unit", taskDeletes.isEmpty())
         // Bounded units are what keep a drain inside the lock's five-minute expiry, so the lock must go back between
         // them rather than being held for the whole backlog.
         assertTrue("Each work unit takes the lock and hands it back", lockReleases.size >= 1)
@@ -408,7 +454,8 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         assertEquals(1, lockReleases.size)
         val released = lockReleases.single().doc().source().utf8ToString()
         assertTrue(released, released.contains("\"released\":true"))
-        assertTrue("A task that could not be drained must survive", deleteRequests.isEmpty())
+        assertTrue("A task that could not be drained must survive", taskDeletes.isEmpty())
+        assertTrue("The lock of a task that is still outstanding must be kept", lockDeletes.isEmpty())
     }
 
     fun `test only data nodes are addressed for cleanup`() {
