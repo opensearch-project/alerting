@@ -364,8 +364,9 @@ object MonitorRunnerService : JobRunner, CoroutineScope, AbstractLifecycleCompon
         if (monitorCtx.multiTenancyEnabled) return
         launch {
             try {
-                AlertCleanupService.recordFallbackCleanupTasks(jobId)
-                AlertCleanupService.announce(jobId)
+                // Most deletes owe nothing -- a monitor's metadata document is deleted from the same index, and most
+                // jobs have no open alerts -- and an announcement goes to every data node, so only announce real work.
+                if (AlertCleanupService.recordFallbackCleanupTasks(jobId).isNotEmpty()) AlertCleanupService.announce(jobId)
             } catch (e: Exception) {
                 logger.error("Failed to announce alert cleanup for deleted job [$jobId].", e)
             }

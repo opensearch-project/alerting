@@ -227,6 +227,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         // A retried work unit would otherwise sleep for real between attempts.
         AlertCleanupService.retryPolicy = BackoffPolicy.noBackoff()
         AlertCleanupService.resumeCursor = null
+        AlertCleanupService.resumeInFlight.set(false)
     }
 
     fun `test nothing is recorded for a monitor with no alerts to move`() {
@@ -543,6 +544,43 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         assertEquals(AlertCleanupTask.CREATED_AT_FIELD, sort.fieldName)
         assertEquals(SortOrder.ASC, sort.order())
         assertEquals(AlertCleanupService.MAX_TASKS_PER_RESUME, searchRequests.single().source().size())
+    }
+
+    fun `test a resume pass does not start while another is still running on the node`() {
+        AlertCleanupService.resumeInFlight.set(true)
+
+        runBlocking { AlertCleanupService.resumeAbandonedTasks() }
+
+        verify(client, never()).search(Mockito.any(SearchRequest::class.java), Mockito.any())
+    }
+
+    fun `test a resume pass hands the node back once it has finished`() {
+        searchResponses.add(taskListResponse(emptyList<String>()))
+
+        runBlocking { AlertCleanupService.resumeAbandonedTasks() }
+
+        assertFalse("A finished pass must not block the next one", AlertCleanupService.resumeInFlight.get())
+    }
+
+    fun `test a delete without the job object reports the task the delete API already recorded`() {
+        // The post-delete hook announces only when this returns something, so a task recorded by the delete API must be
+        // reported even though nothing new is written here.
+        documents[AlertCleanupService.CLEANUP_TASK_INDEX] = taskJson(jobDeleted = true)
+
+        val tasks = runBlocking { AlertCleanupService.recordFallbackCleanupTasks(JOB_ID) }
+
+        assertTrue("One task per scope is found", tasks.isNotEmpty())
+        assertTrue("An existing task must not be overwritten", cursorWrites.isEmpty())
+    }
+
+    fun `test a delete that owes nothing reports no task so nothing is announced`() {
+        // Both scopes count zero alerts, which is the common case for a metadata document or an alert-free job.
+        searchResponses.add(countResponse(0L))
+        searchResponses.add(countResponse(0L))
+
+        val tasks = runBlocking { AlertCleanupService.recordFallbackCleanupTasks("$JOB_ID-metadata") }
+
+        assertTrue(tasks.isEmpty())
     }
 
     fun `test the resume pass carries on past a full page of tasks that keep failing`() {

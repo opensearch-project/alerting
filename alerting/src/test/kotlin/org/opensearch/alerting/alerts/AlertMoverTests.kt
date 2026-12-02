@@ -33,6 +33,7 @@ import org.opensearch.core.rest.RestStatus
 import org.opensearch.index.VersionType
 import org.opensearch.search.SearchHit
 import org.opensearch.search.SearchHits
+import org.opensearch.search.internal.SearchContext
 import org.opensearch.search.sort.FieldSortBuilder
 import org.opensearch.test.OpenSearchTestCase
 import org.opensearch.transport.client.Client
@@ -84,6 +85,11 @@ class AlertMoverTests : OpenSearchTestCase() {
         assertEquals(4L, result.movedCount)
         assertEquals("Exactly maxPages searches may be issued", 2, searchRequests.size)
         assertEquals(6L, result.remainingAtStart)
+        assertEquals(
+            "Only the first page's total is used, so later pages must not pay for an exact count",
+            SearchContext.TRACK_TOTAL_HITS_DISABLED,
+            searchRequests[1].source().trackTotalHitsUpTo()
+        )
         assertNull(result.failure)
     }
 

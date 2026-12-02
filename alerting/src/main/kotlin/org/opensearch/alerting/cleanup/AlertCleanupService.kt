@@ -61,6 +61,7 @@ import org.opensearch.threadpool.ThreadPool
 import org.opensearch.transport.client.Client
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 
 private val log = LogManager.getLogger(AlertCleanupService::class.java)
@@ -204,24 +205,23 @@ object AlertCleanupService : CoroutineScope {
      * nothing finishes on its first work unit. The alert indices can only be the defaults, so a monitor configured with
      * custom alert indices is not cleaned up by this path. Existing tasks are left alone, since a task recorded by the
      * delete API carries better information than this one can.
+     *
+     * Returns every task now outstanding for the job, whether recorded here or already there, so that the caller only
+     * announces a delete that owes a cleanup.
      */
     suspend fun recordFallbackCleanupTasks(jobId: String): List<AlertCleanupTask> {
         if (multiTenancyEnabled) return emptyList()
         return CleanupScope.entries.mapNotNull { scope ->
-            if (findTask(AlertCleanupTask.taskId(jobId, scope)) != null) {
-                null
-            } else {
-                recordTask(
-                    AlertCleanupTask(
-                        jobId = jobId,
-                        scope = scope,
-                        alertIndex = ALERT_INDEX,
-                        alertHistoryIndex = ALERT_HISTORY_WRITE_INDEX,
-                        survivingTriggerIds = emptyList(),
-                        jobDeleted = true
-                    )
+            findTask(AlertCleanupTask.taskId(jobId, scope)) ?: recordTask(
+                AlertCleanupTask(
+                    jobId = jobId,
+                    scope = scope,
+                    alertIndex = ALERT_INDEX,
+                    alertHistoryIndex = ALERT_HISTORY_WRITE_INDEX,
+                    survivingTriggerIds = emptyList(),
+                    jobDeleted = true
                 )
-            }
+            )
         }
     }
 
@@ -624,6 +624,20 @@ object AlertCleanupService : CoroutineScope {
         // The drain is data-plane work; a dedicated cluster manager node does not take it on.
         if (!clusterService.localNode().isDataNode) return
         if (!clusterService.state().routingTable().hasIndex(CLEANUP_TASK_INDEX)) return
+        // The fixed-delay schedule only launches the pass, so a slow pass would otherwise overlap the next one. The
+        // per-task lock already prevents double-draining; this saves the duplicate reads and lock attempts.
+        if (!resumeInFlight.compareAndSet(false, true)) return
+        try {
+            resumeOnePass()
+        } finally {
+            resumeInFlight.set(false)
+        }
+    }
+
+    /** Whether a resume pass is running on this node. */
+    internal val resumeInFlight = AtomicBoolean(false)
+
+    private suspend fun resumeOnePass() {
         val cursor = resumeCursor
         val hits = try {
             val query = QueryBuilders.boolQuery()

@@ -121,7 +121,8 @@ class AlertMover {
                     .sort(FieldSortBuilder("_seq_no").unmappedType("long"))
                     .searchAfter(arrayOf(searchAfter))
                     .size(MOVE_ALERTS_PAGE_SIZE)
-                    .trackTotalHits(true)
+                    // Only the first page's total is used, as the count outstanding when the unit started.
+                    .trackTotalHits(remainingAtStart < 0)
 
                 val activeAlertsRequest = SearchRequest(task.alertIndex)
                     .routing(task.jobId)
