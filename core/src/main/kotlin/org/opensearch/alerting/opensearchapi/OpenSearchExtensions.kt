@@ -253,6 +253,9 @@ abstract class OwnContextElement(
     private fun takeOver(own: ThreadContext.StoredContext) {
         val current = applied.get()
         if (current == null) applied.set(Applied(own)) else current.own = own
+        // Start from the thread's own context: applying on top of the inner element's context would keep its values,
+        // because the injection skips values that are already set
+        own.restore()
         applyToThread()
     }
 }
