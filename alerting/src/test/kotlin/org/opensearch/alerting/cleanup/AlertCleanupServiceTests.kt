@@ -255,6 +255,32 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         assertTrue(source, source.contains("\"surviving_trigger_ids\":[\"kept\"]"))
     }
 
+    fun `test a stale trigger-removal task is removed once nothing it owed is left`() {
+        // Trigger T was removed (task: surviving=[A]) and then re-added with the same id while that task was still
+        // outstanding. Left in place, the old task would move T's new ACTIVE alerts into history as DELETED.
+        documents[AlertCleanupService.CLEANUP_TASK_INDEX] = taskJson(jobDeleted = false, survivingTriggerIds = listOf("A"))
+        searchResponses.add(countResponse(0L))
+
+        val task = runBlocking {
+            AlertCleanupService.recordMonitorCleanupTask(monitor, survivingTriggerIds = listOf("A", "T"), jobDeleted = false)
+        }
+
+        assertNull(task)
+        val delete = taskDeletes.single()
+        assertEquals(TASK_ID, delete.id())
+        assertEquals("The removal must not race a newer save", SEQ_NO, delete.ifSeqNo())
+    }
+
+    fun `test a zero count on delete leaves any recorded task alone`() {
+        // Only a trigger-removal task can go stale this way; a delete's own task is the one the drain needs.
+        documents[AlertCleanupService.CLEANUP_TASK_INDEX] = taskJson(jobDeleted = true)
+        searchResponses.add(countResponse(0L))
+
+        runBlocking { AlertCleanupService.recordMonitorCleanupTask(monitor, survivingTriggerIds = emptyList(), jobDeleted = true) }
+
+        assertTrue(taskDeletes.isEmpty())
+    }
+
     fun `test nothing is recorded when multi-tenancy is enabled`() {
         AlertCleanupService.multiTenancyEnabled = true
 
@@ -514,13 +540,17 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         assertEquals(AlertCleanupService.MAX_TASKS_PER_RESUME, searchRequests.single().source().size())
     }
 
-    private fun taskJson(jobDeleted: Boolean, createdAt: Instant = Instant.ofEpochMilli(1_700_000_000_000L)): String {
+    private fun taskJson(
+        jobDeleted: Boolean,
+        createdAt: Instant = Instant.ofEpochMilli(1_700_000_000_000L),
+        survivingTriggerIds: List<String> = emptyList(),
+    ): String {
         val task = AlertCleanupTask(
             jobId = JOB_ID,
             scope = CleanupScope.MONITOR,
             alertIndex = "alerts",
             alertHistoryIndex = "history-write",
-            survivingTriggerIds = emptyList(),
+            survivingTriggerIds = survivingTriggerIds,
             jobDeleted = jobDeleted,
             createdAt = createdAt
         )

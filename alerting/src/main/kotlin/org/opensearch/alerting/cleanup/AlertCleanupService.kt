@@ -229,7 +229,13 @@ object AlertCleanupService : CoroutineScope {
             // Most saves and deletes have no alerts to move. Counting first keeps the task index, and the lock index
             // behind it, free of documents that would be created only to be drained empty and removed again.
             val outstanding = countOutstanding(task)
-            if (outstanding == 0L) return null
+            if (outstanding == 0L) {
+                // A trigger-removal task from an earlier save excludes only the triggers that survived *that* save, so
+                // a trigger re-added since then would have its new alerts moved by it. A count of zero against the
+                // current triggers means nothing that task owed is left, so it is removed rather than left to run.
+                if (!task.jobDeleted) findTask(task.taskId)?.let { deleteTask(it) }
+                return null
+            }
             // UNKNOWN_OUTSTANDING_COUNT falls through here deliberately: an uncounted task is recorded, not skipped.
             log.info("$outstanding alert(s) to move for [${task.taskId}]; recording a cleanup task.")
             createTaskIndexIfAbsent()
