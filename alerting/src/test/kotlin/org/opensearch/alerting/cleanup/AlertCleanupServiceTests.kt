@@ -53,6 +53,10 @@ import org.opensearch.core.rest.RestStatus
 import org.opensearch.core.xcontent.NamedXContentRegistry
 import org.opensearch.core.xcontent.ToXContent
 import org.opensearch.index.engine.VersionConflictEngineException
+import org.opensearch.index.query.BoolQueryBuilder
+import org.opensearch.index.query.IdsQueryBuilder
+import org.opensearch.index.query.RangeQueryBuilder
+import org.opensearch.search.DocValueFormat
 import org.opensearch.search.SearchHit
 import org.opensearch.search.SearchHits
 import org.opensearch.search.sort.FieldSortBuilder
@@ -222,6 +226,7 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         AlertCleanupService.multiTenancyEnabled = false
         // A retried work unit would otherwise sleep for real between attempts.
         AlertCleanupService.retryPolicy = BackoffPolicy.noBackoff()
+        AlertCleanupService.resumeCursor = null
     }
 
     fun `test nothing is recorded for a monitor with no alerts to move`() {
@@ -540,6 +545,29 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         assertEquals(AlertCleanupService.MAX_TASKS_PER_RESUME, searchRequests.single().source().size())
     }
 
+    fun `test the resume pass carries on past a full page of tasks that keep failing`() {
+        // A task that cannot finish keeps its created_at, so once a full pass worth of them is stuck, a pass that always
+        // started from the oldest task would never reach a newer one whose announcement was lost.
+        val fullPage = (0 until AlertCleanupService.MAX_TASKS_PER_RESUME).map { "task-$it" to 1_000L + it }.toMutableList()
+        // The last two share a created_at, which a range on created_at alone could not tell apart.
+        fullPage[fullPage.size - 2] = "task-98" to 1_099L
+        searchResponses.add(timedTaskListResponse(fullPage))
+        searchResponses.add(timedTaskListResponse(listOf("task-newer" to 2_000L)))
+        searchResponses.add(timedTaskListResponse(emptyList()))
+        documents[LockService.LOCK_INDEX_NAME] = heldLockJson()
+        documents[AlertCleanupService.CLEANUP_TASK_INDEX] = taskJson(jobDeleted = true)
+
+        runBlocking { repeat(3) { AlertCleanupService.resumeAbandonedTasks() } }
+
+        val second = searchRequests[1].source().query() as BoolQueryBuilder
+        assertEquals(1_099L, (second.filter().single() as RangeQueryBuilder).from())
+        assertEquals(setOf("task-98", "task-99"), (second.mustNot().single() as IdsQueryBuilder).ids())
+        assertTrue(
+            "A short page means the backlog was covered, so the next pass starts from the oldest task again",
+            (searchRequests[2].source().query() as BoolQueryBuilder).filter().isEmpty()
+        )
+    }
+
     private fun taskJson(
         jobDeleted: Boolean,
         createdAt: Instant = Instant.ofEpochMilli(1_700_000_000_000L),
@@ -588,9 +616,15 @@ class AlertCleanupServiceTests : OpenSearchTestCase() {
         return searchResponse(SearchHits(arrayOf(hit), TotalHits(500L, TotalHits.Relation.EQUAL_TO), 1.0f))
     }
 
-    private fun taskListResponse(taskIds: List<String>): SearchResponse {
-        val hits = taskIds.mapIndexed { index, id -> SearchHit(index, id, emptyMap(), emptyMap()) }.toTypedArray()
-        return searchResponse(SearchHits(hits, TotalHits(taskIds.size.toLong(), TotalHits.Relation.EQUAL_TO), 1.0f))
+    private fun taskListResponse(taskIds: List<String>): SearchResponse =
+        timedTaskListResponse(taskIds.mapIndexed { index, id -> id to index.toLong() })
+
+    /** Task ids with the created_at each is sorted on, which the resume pass reads back from the sort values. */
+    private fun timedTaskListResponse(tasks: List<Pair<String, Long>>): SearchResponse {
+        val hits = tasks.mapIndexed { index, (id, createdAt) ->
+            SearchHit(index, id, emptyMap(), emptyMap()).apply { sortValues(arrayOf(createdAt), arrayOf(DocValueFormat.RAW)) }
+        }.toTypedArray()
+        return searchResponse(SearchHits(hits, TotalHits(tasks.size.toLong(), TotalHits.Relation.EQUAL_TO), 1.0f))
     }
 
     private fun searchResponse(hits: SearchHits): SearchResponse {

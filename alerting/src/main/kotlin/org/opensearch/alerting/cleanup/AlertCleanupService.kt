@@ -53,6 +53,7 @@ import org.opensearch.core.xcontent.ToXContent
 import org.opensearch.index.IndexNotFoundException
 import org.opensearch.index.engine.VersionConflictEngineException
 import org.opensearch.index.query.QueryBuilders
+import org.opensearch.search.SearchHit
 import org.opensearch.search.builder.SearchSourceBuilder
 import org.opensearch.search.sort.SortOrder
 import org.opensearch.threadpool.Scheduler
@@ -623,9 +624,15 @@ object AlertCleanupService : CoroutineScope {
         // The drain is data-plane work; a dedicated cluster manager node does not take it on.
         if (!clusterService.localNode().isDataNode) return
         if (!clusterService.state().routingTable().hasIndex(CLEANUP_TASK_INDEX)) return
-        val taskIds = try {
+        val cursor = resumeCursor
+        val hits = try {
+            val query = QueryBuilders.boolQuery()
+            if (cursor != null) {
+                query.filter(QueryBuilders.rangeQuery(AlertCleanupTask.CREATED_AT_FIELD).gte(cursor.createdAtMillis))
+                query.mustNot(QueryBuilders.idsQuery().addIds(*cursor.idsAtCreatedAt.toTypedArray()))
+            }
             val request = SearchRequest(CLEANUP_TASK_INDEX).source(
-                SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery())
+                SearchSourceBuilder.searchSource().query(query)
                     // Oldest first, so that a backlog larger than one pass drains in the order it accumulated. Without
                     // an explicit sort the same arbitrary subset can come back every pass while the rest never runs.
                     .sort(AlertCleanupTask.CREATED_AT_FIELD, SortOrder.ASC)
@@ -633,14 +640,38 @@ object AlertCleanupService : CoroutineScope {
                     .fetchSource(false)
             )
             val response: SearchResponse = client.suspendUntil { search(request, it) }
-            response.hits.hits.map { it.id }
+            response.hits.hits
         } catch (e: Exception) {
             log.error("Failed to list outstanding alert cleanup tasks.", e)
             return
         }
-        if (taskIds.isEmpty()) return
+        resumeCursor = nextResumeCursor(cursor, hits)
+        if (hits.isEmpty()) return
+        val taskIds = hits.map { it.id }
         log.info("Resuming ${taskIds.size} outstanding alert cleanup task(s).")
         taskIds.forEach { runTask(it) }
+    }
+
+    /**
+     * Where this node's last full resume pass stopped.
+     *
+     * A task that cannot finish keeps its original `created_at`, so without a cursor the oldest [MAX_TASKS_PER_RESUME]
+     * tasks would be returned every pass once that many were stuck, and no newer task would ever be resumed. Ties on
+     * `created_at` are broken by excluding the ids already seen at that instant, because `_id` cannot be sorted on.
+     * Kept in memory: a node that restarts starts again from the oldest task, which costs one extra pass.
+     */
+    @Volatile
+    internal var resumeCursor: ResumeCursor? = null
+
+    internal data class ResumeCursor(val createdAtMillis: Long, val idsAtCreatedAt: Set<String>)
+
+    /** Advances past a full page, or starts again from the oldest task once the backlog has been covered. */
+    private fun nextResumeCursor(previous: ResumeCursor?, hits: Array<SearchHit>): ResumeCursor? {
+        if (hits.size < MAX_TASKS_PER_RESUME) return null
+        val lastCreatedAt = (hits.last().sortValues[0] as Number).toLong()
+        val idsAtLast = hits.filter { (it.sortValues[0] as Number).toLong() == lastCreatedAt }.map { it.id }.toSet()
+        val carried = if (previous?.createdAtMillis == lastCreatedAt) previous.idsAtCreatedAt else emptySet()
+        return ResumeCursor(lastCreatedAt, carried + idsAtLast)
     }
 
     /** Bound on one resume pass, so a large backlog is worked through over several passes instead of in one burst. */
