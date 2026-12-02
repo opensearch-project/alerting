@@ -143,26 +143,32 @@ class AlertMover {
                 // Known limitation. An alert that fails to copy is excluded from the delete below and stays in the live
                 // index, but the cursor has already moved past its `_seq_no`, so neither a later work unit nor a resume
                 // pass revisits it -- and once a subsequent unit reaches the end of the range cleanly, the task is
-                // removed and that alert is leaked. This applies to any per-item copy failure, not only a permanent one
-                // such as a document that `Alert.parse` cannot read. Trading it for loop-freedom is deliberate: the
+                // removed and that alert is leaked. This applies to any per-item copy failure, and to a document that
+                // `Alert.parse` cannot read, which is skipped below. Trading it for loop-freedom is deliberate: the
                 // alternative is tracking the lowest failed `_seq_no` and rewinding to it, which reintroduces exactly
                 // the unbounded retry this line prevents unless the number of rewinds is also bounded and persisted.
                 // Failures are logged per page, so a leak of this kind is visible in the log rather than silent.
                 val nextSearchAfter = hits.last().seqNo
                 searchAfter = if (nextSearchAfter > searchAfter!!) nextSearchAfter else null
 
-                val indexRequests = hits.map { hit ->
+                val indexRequests = hits.mapNotNull { hit ->
+                    // A document that cannot be parsed will never parse, so it is skipped rather than reported as a
+                    // failure: a failure keeps the range for a retry that can never succeed, and a page made up only
+                    // of such documents would never let the cursor be persisted. The skip is logged with the alert id.
+                    val alert = try {
+                        Alert.parse(alertContentParser(hit.sourceRef), hit.id, hit.version)
+                    } catch (e: Exception) {
+                        log.error("Skipping alert [${hit.id}] for [${task.taskId}]: its document cannot be parsed.", e)
+                        return@mapNotNull null
+                    }
                     IndexRequest(task.alertHistoryIndex)
                         .routing(task.jobId)
-                        .source(
-                            Alert.parse(alertContentParser(hit.sourceRef), hit.id, hit.version)
-                                .copy(state = Alert.State.DELETED)
-                                .toXContentWithUser(XContentFactory.jsonBuilder())
-                        )
+                        .source(alert.copy(state = Alert.State.DELETED).toXContentWithUser(XContentFactory.jsonBuilder()))
                         .version(hit.version)
                         .versionType(VersionType.EXTERNAL_GTE)
                         .id(hit.id)
                 }
+                if (indexRequests.isEmpty()) continue
                 val copyResponse: BulkResponse = client.suspendUntil { bulk(BulkRequest().add(indexRequests), it) }
                 recordFailures(copyResponse, "copy")
 

@@ -25,6 +25,7 @@ import org.opensearch.alerting.randomAlert
 import org.opensearch.alerting.randomQueryLevelMonitor
 import org.opensearch.common.xcontent.XContentFactory
 import org.opensearch.core.action.ActionListener
+import org.opensearch.core.common.bytes.BytesArray
 import org.opensearch.core.common.bytes.BytesReference
 import org.opensearch.core.index.Index
 import org.opensearch.core.index.shard.ShardId
@@ -180,6 +181,38 @@ class AlertMoverTests : OpenSearchTestCase() {
         assertEquals(RestStatus.TOO_MANY_REQUESTS, result.failure!!.status())
         assertEquals("Nothing was copied, so nothing may be deleted", 1, bulkRequests.size)
         assertEquals(0L, result.movedCount)
+    }
+
+    fun `test an alert that cannot be parsed is skipped and the rest of the page is moved`() {
+        val unparseable = hit("alert-1", seqNo = 1L).apply { sourceRef(BytesArray("""{"not_an_alert":""")) }
+        searchResponses.add(
+            searchResponse(
+                SearchHits(arrayOf(hit("alert-0", seqNo = 0L), unparseable), TotalHits(2L, TotalHits.Relation.EQUAL_TO), 1.0f)
+            )
+        )
+        bulkResponses.add(bulkResponse(ids = listOf("alert-0"), failed = false))
+        bulkResponses.add(bulkResponse(ids = listOf("alert-0"), failed = false))
+        searchResponses.add(emptyPage())
+
+        val result = runBlocking { AlertMover.drainAlerts(client, task()) }
+
+        // A parse error never succeeds on retry, so reporting it as a failure would keep the task forever.
+        assertEquals(listOf("alert-0"), bulkRequests.first().requests().map { it.id() })
+        assertEquals(1L, result.movedCount)
+        assertTrue("The drain must reach the end of the range", result.finished)
+        assertNull(result.failure)
+    }
+
+    fun `test a page of only unparseable alerts still advances the cursor`() {
+        val unparseable = hit("alert-0", seqNo = 5L).apply { sourceRef(BytesArray("""{"not_an_alert":""")) }
+        searchResponses.add(searchResponse(SearchHits(arrayOf(unparseable), TotalHits(1L, TotalHits.Relation.EQUAL_TO), 1.0f)))
+
+        val result = runBlocking { AlertMover.drainAlerts(client, task(), maxPages = 1) }
+
+        // Without this, the next work unit would read the same page again, forever.
+        assertEquals(5L, result.nextCursor)
+        assertTrue("Nothing parseable was found, so nothing may be written", bulkRequests.isEmpty())
+        assertNull(result.failure)
     }
 
     private fun task(cursor: Long = AlertCleanupTask.NO_CURSOR) = AlertCleanupTask(
