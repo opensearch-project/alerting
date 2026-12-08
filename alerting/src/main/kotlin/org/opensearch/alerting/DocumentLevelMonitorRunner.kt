@@ -189,12 +189,19 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                         MonitorMetadataService.createRunContextForIndex(concreteIndexName, isIndexCreatedRecently)
                     }
 
+                    val shardCount: Int = getShardsCount(monitorCtx.clusterService!!, concreteIndexName)
                     // Prepare updatedLastRunContext for each index
                     val indexUpdatedRunContext = initializeNewLastRunContext(
                         indexLastRunContext.toMutableMap(),
                         monitorCtx,
                         concreteIndexName,
                     ) as MutableMap<String, Any>
+                    // Drop shards the index no longer has (it was recreated or restored with fewer shards). Keeping them
+                    // would send searches to shard ids that do not exist on every run.
+                    indexUpdatedRunContext.keys.removeIf { key -> key.toIntOrNull()?.let { it >= shardCount } ?: false }
+                    // initializeNewLastRunContext on this branch does not refresh shards_count (newer branches do, in
+                    // MonitorFanOutUtils), so record the index's current shard count here.
+                    indexUpdatedRunContext["shards_count"] = shardCount
                     if (IndexUtils.isAlias(indexName, monitorCtx.clusterService!!.state()) ||
                         IndexUtils.isDataStream(indexName, monitorCtx.clusterService!!.state())
                     ) {
@@ -210,8 +217,7 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                         updatedLastRunContext[concreteIndexName] = indexUpdatedRunContext
                     }
 
-                    val count: Int = indexLastRunContext["shards_count"] as Int
-                    for (i: Int in 0 until count) {
+                    for (i: Int in 0 until shardCount) {
                         val shard = i.toString()
 
                         // update lastRunContext if its a temp monitor as we only want to view the last bit of data then
@@ -460,7 +466,7 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                                 it != "shards_count" &&
                                 it != "index" &&
                                 seq_no != null &&
-                                seq_no >= 0
+                                seq_no >= SequenceNumbers.NO_OPS_PERFORMED
                             ) {
                                 indexLastRunContext[it] = seq_no
                             }
