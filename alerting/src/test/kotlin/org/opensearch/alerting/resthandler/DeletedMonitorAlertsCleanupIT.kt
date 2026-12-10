@@ -108,7 +108,7 @@ class DeletedMonitorAlertsCleanupIT : AlertingRestTestCase() {
         assertEquals("The surviving trigger's alert must stay ACTIVE", Alert.State.ACTIVE, remaining.single().state)
     }
 
-    fun `test deleting a workflow moves its chained alerts but preserves a live delegate monitor's alerts`() {
+    fun `test deleting a workflow moves its chained alerts and its kept delegate's alerts from the workflow's runs`() {
         client().updateSettings(ScheduledJobSettings.SWEEPER_ENABLED.key, true)
         putAlertMappings()
 
@@ -126,16 +126,23 @@ class DeletedMonitorAlertsCleanupIT : AlertingRestTestCase() {
                 triggerId = chainedAlertTrigger.id
             )
         }
-        // The delegate monitor's own alerts also carry the workflow id, but they belong to a monitor that is still
-        // live. Moving them to the history index would be data loss, so the cleanup must leave them alone.
-        seedActiveAlerts(delegateMonitor.id) { randomAlert(delegateMonitor).copy(workflowId = workflow.id) }
+        // Alerts the delegate raised during the workflow's runs carry the workflow id too. AlertService loads them with
+        // that workflow id only while the workflow runs, so once it is deleted nothing else would ever close them.
+        seedActiveAlerts("${delegateMonitor.id}-in-workflow") { randomAlert(delegateMonitor).copy(workflowId = workflow.id) }
+        // The delegate's standalone alerts carry no workflow id. The delegate is kept and still live, so moving these to
+        // the history index would take alerts away from a running monitor.
+        seedActiveAlerts("${delegateMonitor.id}-standalone") { randomAlert(delegateMonitor).copy(workflowId = "") }
 
         assertEquals("Test setup did not seed the expected chained alerts", ALERT_COUNT, countAlerts(""))
-        assertEquals("Test setup did not seed the expected delegate alerts", ALERT_COUNT, countAlerts(delegateMonitor.id))
+        assertEquals("Test setup did not seed the expected delegate alerts", 2 * ALERT_COUNT, countAlerts(delegateMonitor.id))
 
         deleteWorkflow(workflow, deleteDelegates = false)
 
         awaitCleanup("")
+        OpenSearchTestCase.waitUntil({
+            countAlerts(delegateMonitor.id) == ALERT_COUNT &&
+                countAlerts(delegateMonitor.id, AlertIndices.ALERT_HISTORY_WRITE_INDEX) == ALERT_COUNT
+        }, CLEANUP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
 
         assertEquals(
             "Chained alerts were left behind in ${AlertIndices.ALERT_INDEX} for the deleted workflow ${workflow.id}",
@@ -148,14 +155,16 @@ class DeletedMonitorAlertsCleanupIT : AlertingRestTestCase() {
             countAlerts("", AlertIndices.ALERT_HISTORY_WRITE_INDEX)
         )
         assertEquals(
-            "A live delegate monitor's alerts were moved out of ${AlertIndices.ALERT_INDEX}",
+            "Not every alert the delegate raised in the deleted workflow reached ${AlertIndices.ALERT_HISTORY_WRITE_INDEX}",
             ALERT_COUNT,
-            countAlerts(delegateMonitor.id)
-        )
-        assertEquals(
-            "A live delegate monitor's alerts were copied into ${AlertIndices.ALERT_HISTORY_WRITE_INDEX}",
-            0,
             countAlerts(delegateMonitor.id, AlertIndices.ALERT_HISTORY_WRITE_INDEX)
+        )
+        val remaining = searchAlerts(delegateMonitor, size = 2 * ALERT_COUNT)
+        assertEquals("The kept delegate's standalone alerts must stay ACTIVE", ALERT_COUNT, remaining.size)
+        assertEquals(
+            "Only the delegate's standalone alerts may stay in ${AlertIndices.ALERT_INDEX}",
+            listOf(""),
+            remaining.map { it.workflowId }.distinct()
         )
     }
 

@@ -22,6 +22,15 @@
     "job_deleted": {
       "type": "boolean"
     },
+    "delegate_monitor_ids": {
+      "type": "keyword"
+    },
+    "phase": {
+      "type": "integer"
+    },
+    "failed_attempts": {
+      "type": "integer"
+    },
     "cursor": {
       "type": "long"
     },

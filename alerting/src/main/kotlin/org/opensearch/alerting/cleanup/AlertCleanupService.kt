@@ -23,7 +23,7 @@ import org.opensearch.action.index.IndexRequest
 import org.opensearch.action.index.IndexResponse
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
-import org.opensearch.action.support.WriteRequest
+import org.opensearch.alerting.alerts.AlertDrainResult
 import org.opensearch.alerting.alerts.AlertIndices.Companion.ALERT_HISTORY_WRITE_INDEX
 import org.opensearch.alerting.alerts.AlertIndices.Companion.ALERT_INDEX
 import org.opensearch.alerting.alerts.AlertMover
@@ -74,15 +74,18 @@ private val log = LogManager.getLogger(AlertCleanupService::class.java)
  *
  * 1. **Record.** The task is written by the delete/update path *before* the job document is removed, because that is
  *    the only point at which the monitor's configured alert indices are still readable. Recording before the point of
- *    no return also means a crash can leave a task with no delete, which [isTaskStillApplicable] discards -- the
+ *    no return also means a crash can leave a task with no delete, which [applicabilityOf] discards -- the
  *    reverse ordering would leave a delete with no task, which nothing could ever discover.
  * 2. **Announce.** Once the delete has committed, the cluster is notified and every data node races for the task's
  *    lock. The winner drains; the rest drop the notification.
  * 3. **Drain in bounded work units.** The lock is handed to any claimant once it is [LockService.LOCK_EXPIRED_MINUTES]
  *    old and its holder cannot refresh it, so the holder moves at most [AlertMover.MAX_PAGES_PER_WORK_UNIT] pages,
  *    persists the cursor, releases the lock, and re-acquires for the next unit.
- * 4. **Resume.** [resumeAbandonedTasks] runs periodically and offers every outstanding task to the cluster again, so a
- *    task whose holder died -- or whose announcement was never delivered -- is picked up and finished from its cursor.
+ * 4. **Resume.** [resumeAbandonedTasks] runs periodically, on the node holding the task index's primary, and runs every
+ *    outstanding task again, so a task whose holder died -- or whose announcement was never delivered -- is picked up
+ *    and finished from its cursor.
+ * 5. **Give up, loudly.** A range that keeps failing is retried at most [MAX_FAILED_ATTEMPTS] times and then given up
+ *    on with an error log, so a task that can never finish does not stay in the index and get re-read forever.
  *
  * Nothing here inspects the alerts index to decide which alerts *look* orphaned. The task names the job exactly, and a
  * wrong positive would move a live monitor's alerts into history.
@@ -177,11 +180,16 @@ object AlertCleanupService : CoroutineScope {
      * A workflow has no alert indices of its own, so they are taken from the first delegate monitor that still exists.
      * Resolving this at record time rather than at drain time is deliberate: on the delete path the delegates may
      * themselves be gone by the time the drain runs.
+     *
+     * [keptDelegateMonitorIds] are the delegates that survive a workflow delete. The alerts they raised during this
+     * workflow's runs are drained too, because nothing loads them again once the workflow is gone. A delegate that is
+     * deleted along with the workflow is left out: its own task drains every alert it has.
      */
     suspend fun recordWorkflowCleanupTask(
         workflow: Workflow,
         survivingTriggerIds: List<String>,
         jobDeleted: Boolean,
+        keptDelegateMonitorIds: List<String> = emptyList(),
     ): AlertCleanupTask? {
         if (multiTenancyEnabled) return null
         val (alertIndex, alertHistoryIndex) = resolveWorkflowAlertIndices(workflow)
@@ -192,7 +200,8 @@ object AlertCleanupService : CoroutineScope {
                 alertIndex = alertIndex,
                 alertHistoryIndex = alertHistoryIndex,
                 survivingTriggerIds = survivingTriggerIds,
-                jobDeleted = jobDeleted
+                jobDeleted = jobDeleted,
+                delegateMonitorIds = if (jobDeleted) keptDelegateMonitorIds.distinct() else emptyList()
             )
         )
     }
@@ -240,10 +249,11 @@ object AlertCleanupService : CoroutineScope {
             // UNKNOWN_OUTSTANDING_COUNT falls through here deliberately: an uncounted task is recorded, not skipped.
             log.info("$outstanding alert(s) to move for [${task.taskId}]; recording a cleanup task.")
             createTaskIndexIfAbsent()
+            // No forced refresh: every read of a task is a realtime GET by id, and the only search -- the resume pass --
+            // runs long after the next scheduled refresh. This write is on the delete API's synchronous path.
             val request = IndexRequest(CLEANUP_TASK_INDEX)
                 .id(task.taskId)
                 .source(task.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS))
-                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             val response: IndexResponse = client.suspendUntilStashed { index(request, it) }
             task.copy(seqNo = response.seqNo, primaryTerm = response.primaryTerm)
         } catch (e: Exception) {
@@ -255,20 +265,22 @@ object AlertCleanupService : CoroutineScope {
     }
 
     /**
-     * How many alerts [task] would move.
+     * How many alerts [task] would move, across all of its phases.
      *
      * `size(0)` with `trackTotalHits(true)`, so the answer is not capped by the default search size of 10 -- the same
      * cap that silently truncated the original cleanup.
      */
     private suspend fun countOutstanding(task: AlertCleanupTask): Long {
         return try {
-            val request = SearchRequest(task.alertIndex)
-                .routing(task.jobId)
-                .source(SearchSourceBuilder.searchSource().query(task.query()).size(0).trackTotalHits(true))
-            val response: SearchResponse = client.suspendUntilStashed { search(request, it) }
-            response.hits.totalHits?.value ?: 0L
+            task.remainingPhases().sumOf { (routing, query) ->
+                val request = SearchRequest(task.alertIndex)
+                    .routing(routing)
+                    .source(SearchSourceBuilder.searchSource().query(query).size(0).trackTotalHits(true))
+                val response: SearchResponse = client.suspendUntilStashed { search(request, it) }
+                response.hits.totalHits?.value ?: 0L
+            }
         } catch (e: Exception) {
-            if (e is IndexNotFoundException || e.cause is IndexNotFoundException) return 0L
+            if (isIndexNotFound(e)) return 0L
             // Unknown rather than zero. Recording the task is the safe error: a drain that finds nothing removes it.
             log.warn("Failed to count alerts outstanding for [${task.taskId}]; recording the task anyway.", e)
             UNKNOWN_OUTSTANDING_COUNT
@@ -463,8 +475,8 @@ object AlertCleanupService : CoroutineScope {
     }
 
     /**
-     * One work unit: drain a bounded number of pages, then either persist the advanced cursor or remove the finished
-     * task.
+     * One work unit: drain a bounded number of pages, then persist the advanced cursor, move on to the next phase, or
+     * remove the finished task.
      */
     private suspend fun runWorkUnit(taskId: String): UnitOutcome {
         val task = findTask(taskId) ?: return UnitOutcome.STOP
@@ -475,28 +487,85 @@ object AlertCleanupService : CoroutineScope {
             TaskApplicability.DRAIN -> {}
         }
 
-        val result = retryPolicy.retry(log, RETRY_ON) {
-            val attempt = AlertMover.drainAlerts(client, task)
-            // A unit that moved nothing has made no progress, so retrying it here -- while the lock is still held --
-            // is worth a backoff. A partial success is left to the next unit, which resumes from the new cursor.
-            val failure = attempt.failure
-            if (failure != null && attempt.movedCount == 0L) throw failure
-            attempt
+        var lastAttempt: AlertDrainResult? = null
+        val result = try {
+            retryPolicy.retry(log, RETRY_ON) {
+                val attempt = AlertMover.drainAlerts(client, task)
+                lastAttempt = attempt
+                // A unit that moved nothing has made no progress, so retrying it here -- while the lock is still held --
+                // is worth a backoff. A partial success is left to the next unit, which resumes from the new cursor.
+                val failure = attempt.failure
+                if (failure != null && attempt.movedCount == 0L) throw failure
+                attempt
+            }
+        } catch (e: Exception) {
+            // The alert index is gone, and every alert this phase owed went with it.
+            if (isIndexNotFound(e)) {
+                log.info("The alert index ${task.alertIndex} of [$taskId] no longer exists; nothing is left to move.")
+                return completePhase(task, movedCount = 0L)
+            }
+            // The drain ran to a result whose failure was retried and is still failing: handle it as a result.
+            // Anything else (a failed search, say) left no position to rewind to, so the range is retried as it was.
+            lastAttempt?.takeIf { it.failure === e } ?: return recordFailedAttempt(task, e)
         }
 
-        if (result.finished) {
-            if (result.failure == null) return deleteTask(task)
-            // Pages remain unmoved. Leave the task in place with its cursor unchanged so that the periodic resume
-            // retries the same range rather than skipping it; moving alerts is idempotent, so a retry is safe.
-            log.warn("Alert cleanup for [$taskId] reached the end of its range with failures; will retry.", result.failure)
-            return UnitOutcome.STOP
+        val failure = result.failure
+        if (failure == null) {
+            if (result.finished) return completePhase(task, result.movedCount)
+            val advanced = task.copy(cursor = result.nextCursor!!, movedCount = task.movedCount + result.movedCount, failedAttempts = 0)
+            return if (persistCursor(advanced)) UnitOutcome.CONTINUE else UnitOutcome.STOP
         }
 
-        val advanced = task.copy(cursor = result.nextCursor!!, movedCount = task.movedCount + result.movedCount)
-        if (!persistCursor(advanced)) return UnitOutcome.STOP
-        // A work unit that failed to move anything is not making progress; hand it to the periodic resume instead of
-        // spinning on it while holding the lock.
-        return if (result.failure == null || result.movedCount > 0) UnitOutcome.CONTINUE else UnitOutcome.STOP
+        // Some alerts failed to move. Moving them is idempotent, so they are retried rather than skipped: the cursor is
+        // rewound to just before the first of them. A unit that moved something has made progress, which is bounded by
+        // the number of alerts left, so it carries on; a unit that moved nothing counts towards giving up.
+        val movedCount = task.movedCount + result.movedCount
+        val attempts = if (result.movedCount > 0) 0 else task.failedAttempts + 1
+        if (attempts >= MAX_FAILED_ATTEMPTS) {
+            log.error(
+                "Giving up on alerts of [$taskId] that failed to move $attempts times in a row; they stay ACTIVE in " +
+                    "${task.alertIndex}. The cleanup carries on past them.",
+                failure
+            )
+            if (result.finished) return completePhase(task, result.movedCount)
+            val skipped = task.copy(cursor = result.nextCursor!!, movedCount = movedCount, failedAttempts = 0)
+            return if (persistCursor(skipped)) UnitOutcome.CONTINUE else UnitOutcome.STOP
+        }
+        log.warn(
+            "Alert cleanup work unit for [$taskId] failed to move some alerts (attempt $attempts of $MAX_FAILED_ATTEMPTS " +
+                "without progress); they will be retried.",
+            failure
+        )
+        val end = result.nextCursor ?: Long.MAX_VALUE
+        val rewound = result.lowestFailedSeqNo?.let { minOf(end, it - 1) } ?: task.cursor
+        val retry = task.copy(cursor = maxOf(task.cursor, rewound), movedCount = movedCount, failedAttempts = attempts)
+        if (!persistCursor(retry)) return UnitOutcome.STOP
+        return if (attempts == 0) UnitOutcome.CONTINUE else UnitOutcome.STOP
+    }
+
+    /**
+     * Counts a work unit that failed without making progress, and gives the task up once that has happened
+     * [MAX_FAILED_ATTEMPTS] times in a row. The task is retried from its unchanged cursor until then.
+     */
+    private suspend fun recordFailedAttempt(task: AlertCleanupTask, e: Exception): UnitOutcome {
+        val attempts = task.failedAttempts + 1
+        if (attempts >= MAX_FAILED_ATTEMPTS) {
+            log.error(
+                "Giving up on alert cleanup task [${task.taskId}] after $attempts failed work units in a row; its remaining " +
+                    "alerts stay ACTIVE in ${task.alertIndex}.",
+                e
+            )
+            return deleteTask(task)
+        }
+        log.error("Alert cleanup work unit for [${task.taskId}] failed (attempt $attempts of $MAX_FAILED_ATTEMPTS).", e)
+        persistCursor(task.copy(failedAttempts = attempts))
+        return UnitOutcome.STOP
+    }
+
+    /** Moves [task] on to its next phase, or removes it once the last phase is drained. */
+    private suspend fun completePhase(task: AlertCleanupTask, movedCount: Long): UnitOutcome {
+        val next = task.nextPhase()?.copy(movedCount = task.movedCount + movedCount) ?: return deleteTask(task)
+        return if (persistCursor(next)) UnitOutcome.CONTINUE else UnitOutcome.STOP
     }
 
     /** What a drain should do with a task, having checked it against the job it names. */
@@ -564,7 +633,6 @@ object AlertCleanupService : CoroutineScope {
                 .source(task.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS))
                 .setIfSeqNo(task.seqNo)
                 .setIfPrimaryTerm(task.primaryTerm)
-                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             client.suspendUntilStashed<IndexResponse> { index(request, it) }
             true
         } catch (e: VersionConflictEngineException) {
@@ -583,7 +651,7 @@ object AlertCleanupService : CoroutineScope {
     // ---------------------------------------------------------------------------------------------------------------
 
     /**
-     * Re-offers every outstanding task to the cluster.
+     * Runs every outstanding task again.
      *
      * This is what notices a task whose holder left the cluster mid-drain, and what covers a task whose announcement
      * was never delivered. It reads the task index only -- it never decides for itself that an alert is orphaned.
@@ -621,9 +689,12 @@ object AlertCleanupService : CoroutineScope {
 
     suspend fun resumeAbandonedTasks() {
         if (multiTenancyEnabled) return
-        // The drain is data-plane work; a dedicated cluster manager node does not take it on.
-        if (!clusterService.localNode().isDataNode) return
         if (!clusterService.state().routingTable().hasIndex(CLEANUP_TASK_INDEX)) return
+        // Every data node schedules the pass, but only one runs it. Otherwise each would read every outstanding task and
+        // its lock only to lose the race on all but a few, and that cost grows as data nodes x backlog. The task index
+        // primary is a choice every node agrees on without coordination, it is always a data node, and it is where the
+        // pass's reads land anyway. If it moves mid-interval, the next holder runs the following pass.
+        if (!holdsTaskIndexPrimary()) return
         // The fixed-delay schedule only launches the pass, so a slow pass would otherwise overlap the next one. The
         // per-task lock already prevents double-draining; this saves the duplicate reads and lock attempts.
         if (!resumeInFlight.compareAndSet(false, true)) return
@@ -632,6 +703,12 @@ object AlertCleanupService : CoroutineScope {
         } finally {
             resumeInFlight.set(false)
         }
+    }
+
+    private fun holdsTaskIndexPrimary(): Boolean {
+        val localNodeId = clusterService.localNode().id
+        return clusterService.state().routingTable().allShards(CLEANUP_TASK_INDEX)
+            .any { it.primary() && it.active() && it.currentNodeId() == localNodeId }
     }
 
     /** Whether a resume pass is running on this node. */
@@ -708,9 +785,19 @@ object AlertCleanupService : CoroutineScope {
      */
     val RECORD_COMMIT_GRACE: Duration = Duration.ofMinutes(1)
 
+    /**
+     * Consecutive work units that may fail without moving anything before the alerts they were retrying are given up
+     * on. At the default resume interval of ten minutes this is well over an hour of retries -- long enough to ride out
+     * a rejected bulk queue or a recovering shard, short enough that a range that can never be moved (a mapping
+     * conflict in the history index, say) does not keep its task, and every pass's reads of it, forever.
+     */
+    const val MAX_FAILED_ATTEMPTS = 10
+
     // ---------------------------------------------------------------------------------------------------------------
     // Storage
     // ---------------------------------------------------------------------------------------------------------------
+
+    private fun isIndexNotFound(e: Exception): Boolean = e is IndexNotFoundException || e.cause is IndexNotFoundException
 
     private suspend fun findTask(taskId: String): AlertCleanupTask? {
         return try {
@@ -740,7 +827,6 @@ object AlertCleanupService : CoroutineScope {
             val request = DeleteRequest(CLEANUP_TASK_INDEX, task.taskId)
                 .setIfSeqNo(task.seqNo)
                 .setIfPrimaryTerm(task.primaryTerm)
-                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
             client.suspendUntilStashed<DeleteResponse> { delete(request, it) }
             log.info("Alert cleanup task [${task.taskId}] is complete and has been removed.")
             UnitOutcome.COMPLETED

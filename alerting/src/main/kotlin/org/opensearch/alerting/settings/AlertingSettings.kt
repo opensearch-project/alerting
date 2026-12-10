@@ -148,11 +148,12 @@ class AlertingSettings {
         )
 
         /**
-         * How often a data node re-offers outstanding alert cleanup tasks to the cluster.
+         * How often outstanding alert cleanup tasks are resumed, by the node holding the cleanup task index's primary.
          *
          * This is the interval within which the cleanup of a job's alerts recovers from the loss of the node that was
-         * draining it, or from an announcement that was never delivered. Lowering it shortens that window at the cost of
-         * one search of the cleanup task index per node per interval.
+         * draining it, or from an announcement that was never delivered, and the spacing between retries of alerts that
+         * failed to move. Lowering it shortens that window at the cost of one search of the cleanup task index per
+         * interval.
          */
         val ALERT_CLEANUP_RESUME_INTERVAL = Setting.positiveTimeSetting(
             "plugins.alerting.alert_cleanup_resume_interval",

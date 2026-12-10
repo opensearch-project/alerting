@@ -155,9 +155,11 @@ class AlertCleanupTaskIT : AlertingRestTestCase() {
      * The `_source` of the cleanup task document [taskId], or null if there is none.
      *
      * Read with `ignore_unavailable`, because the task index is created on the first task the cluster ever owes and so
-     * may legitimately not exist yet. Task writes use an immediate refresh, so a task that exists is always visible.
+     * may legitimately not exist yet. Task writes do not force a refresh (the service only ever reads a task with a
+     * realtime GET), so the index is refreshed first.
      */
     private fun cleanupTask(taskId: String): Map<String, Any>? {
+        refreshCleanupTaskIndex()
         val body = """{ "size" : 1, "query" : { "ids" : { "values" : ["$taskId"] } } }"""
         val response = adminClient().makeRequest(
             "POST", "/${AlertCleanupService.CLEANUP_TASK_INDEX}/_search", mapOf("ignore_unavailable" to "true"),
@@ -171,11 +173,19 @@ class AlertCleanupTaskIT : AlertingRestTestCase() {
 
     /** How many cleanup tasks the cluster currently owes, across every job and scope. */
     private fun countCleanupTasks(): Int {
+        refreshCleanupTaskIndex()
         val response = adminClient().makeRequest(
             "GET", "/${AlertCleanupService.CLEANUP_TASK_INDEX}/_count", mapOf("ignore_unavailable" to "true")
         )
         assertEquals("Cleanup task count failed", RestStatus.OK, response.restStatus())
         return (response.asMap()["count"] as Number).toInt()
+    }
+
+    private fun refreshCleanupTaskIndex() {
+        val response = adminClient().makeRequest(
+            "POST", "/${AlertCleanupService.CLEANUP_TASK_INDEX}/_refresh", mapOf("ignore_unavailable" to "true")
+        )
+        assertEquals("Cleanup task index refresh failed", RestStatus.OK, response.restStatus())
     }
 
     companion object {

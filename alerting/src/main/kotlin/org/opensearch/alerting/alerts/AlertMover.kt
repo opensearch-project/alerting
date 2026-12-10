@@ -48,6 +48,11 @@ data class AlertDrainResult(
      * `BackoffPolicy.retry` can engage on `TOO_MANY_REQUESTS`; the work unit is safe to re-run either way.
      */
     val failure: OpenSearchStatusException?,
+    /**
+     * The lowest `_seq_no` among the alerts that failed to copy or delete, or `null` if none did. The caller rewinds
+     * the persisted cursor to just before it so that a later unit retries those alerts instead of skipping them.
+     */
+    val lowestFailedSeqNo: Long? = null,
 ) {
     val finished: Boolean get() = nextCursor == null
 }
@@ -64,9 +69,9 @@ class AlertMover {
          * Pages moved under a single lock acquisition before the cursor is persisted and the lock released.
          *
          * The cleanup lock is handed to any claimant once it is five minutes old and its holder has no way to refresh
-         * it, so a work unit must finish comfortably inside that window. 20 pages is 2,000 alerts -- four searches and
-         * bulk pairs' worth of latency, far short of five minutes, while still amortising the lock round trips over a
-         * backlog of tens of thousands.
+         * it, so a work unit must finish comfortably inside that window. 20 pages is 2,000 alerts -- up to 20 searches
+         * and 40 bulk calls, far short of five minutes, while still amortising the lock round trips over a backlog of
+         * tens of thousands.
          */
         const val MAX_PAGES_PER_WORK_UNIT = 20
 
@@ -97,10 +102,15 @@ class AlertMover {
             val failureMessages = mutableListOf<String>()
             var retryCause: Throwable? = null
             var failureStatus: RestStatus? = null
+            var lowestFailedSeqNo: Long? = null
+            val seqNoById = mutableMapOf<String, Long>()
 
             fun recordFailures(response: BulkResponse, verb: String) {
                 val failedItems = response.items.filter { it.isFailed }
                 if (failedItems.isEmpty()) return
+                failedItems.mapNotNull { seqNoById[it.id] }.minOrNull()?.let { lowest ->
+                    lowestFailedSeqNo = minOf(lowest, lowestFailedSeqNo ?: lowest)
+                }
                 failureMessages.add("Failed to $verb alerts for [${task.taskId}]: ${response.buildFailureMessage()}")
                 val throttled = failedItems.firstOrNull { it.status() == RestStatus.TOO_MANY_REQUESTS }
                 if (throttled != null) {
@@ -125,7 +135,7 @@ class AlertMover {
                     .trackTotalHits(remainingAtStart < 0)
 
                 val activeAlertsRequest = SearchRequest(task.alertIndex)
-                    .routing(task.jobId)
+                    .routing(task.routing)
                     .source(activeAlertsQuery)
                 val response: SearchResponse = client.suspendUntilStashed { search(activeAlertsRequest, it) }
 
@@ -139,16 +149,16 @@ class AlertMover {
                 }
 
                 // Advance the cursor before doing any work so that a page whose documents all fail to copy cannot
-                // cause an infinite loop. `_seq_no` is strictly increasing, so a non-advancing cursor ends the drain.
+                // cause an infinite loop within this unit. `_seq_no` is strictly increasing, so a non-advancing cursor
+                // ends the drain.
                 //
-                // Known limitation. An alert that fails to copy is excluded from the delete below and stays in the live
-                // index, but the cursor has already moved past its `_seq_no`, so neither a later work unit nor a resume
-                // pass revisits it -- and once a subsequent unit reaches the end of the range cleanly, the task is
-                // removed and that alert is leaked. This applies to any per-item copy failure, and to a document that
-                // `Alert.parse` cannot read, which is skipped below. Trading it for loop-freedom is deliberate: the
-                // alternative is tracking the lowest failed `_seq_no` and rewinding to it, which reintroduces exactly
-                // the unbounded retry this line prevents unless the number of rewinds is also bounded and persisted.
-                // Failures are logged per page, so a leak of this kind is visible in the log rather than silent.
+                // An alert that fails to copy or delete stays in the live index behind this cursor. It is not lost:
+                // its `_seq_no` is reported as [AlertDrainResult.lowestFailedSeqNo], and the caller persists a cursor
+                // rewound to just before it, so a later unit retries it. The number of retries is bounded and
+                // persisted by the caller (AlertCleanupService.MAX_FAILED_ATTEMPTS), after which the alert is given up
+                // on with an error log. A document that `Alert.parse` cannot read is skipped below for the same reason
+                // without any retry, because it can never succeed.
+                hits.forEach { seqNoById[it.id] = it.seqNo }
                 val nextSearchAfter = hits.last().seqNo
                 searchAfter = if (nextSearchAfter > searchAfter!!) nextSearchAfter else null
 
@@ -163,7 +173,7 @@ class AlertMover {
                         return@mapNotNull null
                     }
                     IndexRequest(task.alertHistoryIndex)
-                        .routing(task.jobId)
+                        .routing(task.routing)
                         .source(alert.copy(state = Alert.State.DELETED).toXContentWithUser(XContentFactory.jsonBuilder()))
                         .version(hit.version)
                         .versionType(VersionType.EXTERNAL_GTE)
@@ -175,7 +185,7 @@ class AlertMover {
 
                 val deleteRequests = copyResponse.items.filterNot { it.isFailed }.map {
                     DeleteRequest(task.alertIndex, it.id)
-                        .routing(task.jobId)
+                        .routing(task.routing)
                         .version(it.version)
                         .versionType(VersionType.EXTERNAL_GTE)
                 }
@@ -203,7 +213,8 @@ class AlertMover {
                         failureStatus ?: RestStatus.INTERNAL_SERVER_ERROR,
                         retryCause
                     )
-                }
+                },
+                lowestFailedSeqNo = lowestFailedSeqNo
             )
         }
 

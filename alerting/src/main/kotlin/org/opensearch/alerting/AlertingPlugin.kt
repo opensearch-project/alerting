@@ -402,8 +402,8 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
 
         DeleteMonitorService.initialize(client, lockService, sdkClient)
 
-        // Backstop for a cleanup whose announcement was lost, or whose executor left the cluster mid-drain. Every data
-        // node runs it; the per-task lock decides which one actually resumes each task.
+        // Backstop for a cleanup whose announcement was lost, or whose executor left the cluster mid-drain. Every node
+        // schedules it, and only the node holding the cleanup task index's primary runs it.
         AlertCleanupService.scheduleResume(threadPool, AlertingSettings.ALERT_CLEANUP_RESUME_INTERVAL.get(settings))
 
         val providerType = AlertingSettings.JOB_QUEUE_ACCOUNT_PROVIDER_TYPE.get(settings)

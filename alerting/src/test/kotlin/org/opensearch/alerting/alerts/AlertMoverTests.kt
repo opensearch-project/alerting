@@ -227,6 +227,56 @@ class AlertMoverTests : OpenSearchTestCase() {
         assertNull(result.failure)
     }
 
+    fun `test the lowest failed seq no is reported so the caller can rewind to it`() {
+        searchResponses.add(pageOf(seqNos = listOf(4L, 5L), total = 4))
+        bulkResponses.add(
+            bulkResponse(
+                items = listOf(
+                    itemResponse(id = "alert-0", failed = false),
+                    itemResponse(itemId = 1, id = "alert-1", failed = true, status = RestStatus.TOO_MANY_REQUESTS)
+                )
+            )
+        )
+        bulkResponses.add(bulkResponse(ids = listOf("alert-0"), failed = false))
+        searchResponses.add(pageOf(seqNos = listOf(8L, 9L), total = 4))
+        bulkResponses.add(
+            bulkResponse(
+                items = listOf(
+                    itemResponse(id = "alert-0", failed = true, status = RestStatus.TOO_MANY_REQUESTS),
+                    itemResponse(itemId = 1, id = "alert-1", failed = false)
+                )
+            )
+        )
+        bulkResponses.add(bulkResponse(ids = listOf("alert-1"), failed = false))
+
+        val result = runBlocking { AlertMover.drainAlerts(client, task(), maxPages = 2) }
+
+        // alert-1 at seq 5 is the first alert that did not move; seq 8 failed later in the unit.
+        assertEquals(5L, result.lowestFailedSeqNo)
+        assertEquals(9L, result.nextCursor)
+    }
+
+    fun `test a delegate phase is searched and written with the delegate's routing`() {
+        // A delegate's alerts are routed by its monitor id. Searching or deleting them with the workflow's routing would
+        // miss them on an alert index with more than one shard.
+        searchResponses.add(pageOf(seqNos = listOf(0L), total = 1))
+        bulkResponses.add(bulkResponse(ids = listOf("alert-0"), failed = false))
+        bulkResponses.add(bulkResponse(ids = listOf("alert-0"), failed = false))
+        searchResponses.add(emptyPage())
+        val delegatePhase = task().copy(
+            jobId = "workflow-1",
+            scope = CleanupScope.WORKFLOW,
+            delegateMonitorIds = listOf("delegate-1"),
+            phase = 1
+        )
+
+        runBlocking { AlertMover.drainAlerts(client, delegatePhase) }
+
+        assertEquals(listOf("delegate-1", "delegate-1"), searchRequests.map { it.routing() })
+        assertEquals("delegate-1", (bulkRequests[0].requests().single() as IndexRequest).routing())
+        assertEquals("delegate-1", (bulkRequests[1].requests().single() as DeleteRequest).routing())
+    }
+
     private fun task(cursor: Long = AlertCleanupTask.NO_CURSOR) = AlertCleanupTask(
         jobId = "monitor-1",
         scope = CleanupScope.MONITOR,

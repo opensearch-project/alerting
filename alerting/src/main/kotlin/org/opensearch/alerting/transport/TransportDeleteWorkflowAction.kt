@@ -189,11 +189,13 @@ class TransportDeleteWorkflowAction @Inject constructor(
                     }
 
                     // Recorded before the workflow document goes: the alert indices for its chained alerts are resolved
-                    // from a delegate monitor, and the delegates may themselves be deleted below.
+                    // from a delegate monitor, and the delegates may themselves be deleted below. Delegates that are kept
+                    // still hold the alerts they raised in this workflow's runs, which nothing loads once it is gone.
                     AlertCleanupService.recordWorkflowCleanupTask(
                         workflow = workflow,
                         survivingTriggerIds = emptyList(),
-                        jobDeleted = true
+                        jobDeleted = true,
+                        keptDelegateMonitorIds = if (deleteDelegateMonitors == true) emptyList() else delegateMonitorIds
                     )
 
                     val deleteResponse = deleteWorkflow(deleteRequest)

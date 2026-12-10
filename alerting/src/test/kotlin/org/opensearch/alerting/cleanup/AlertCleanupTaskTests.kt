@@ -28,10 +28,13 @@ class AlertCleanupTaskTests : OpenSearchTestCase() {
             alertHistoryIndex = "custom-alerts-history-write",
             survivingTriggerIds = listOf("trigger-a", "trigger-b"),
             jobDeleted = false,
+            delegateMonitorIds = listOf("delegate-1"),
+            phase = 1,
             cursor = 4_211L,
             movedCount = 900L,
             // Persisted as epoch millis, so a nanosecond-precision Instant would not compare equal.
-            createdAt = Instant.ofEpochMilli(1_700_000_000_000L)
+            createdAt = Instant.ofEpochMilli(1_700_000_000_000L),
+            failedAttempts = 3
         )
 
         val parsed = parse(task)
@@ -103,6 +106,32 @@ class AlertCleanupTaskTests : OpenSearchTestCase() {
         // A delegate monitor's own alerts also carry the workflow id. They must be left alone because the delegate is
         // still live, and an empty monitor id is what tells the two apart.
         assertEquals("", clauses[Alert.MONITOR_ID_FIELD])
+    }
+
+    fun `test a deleted workflow's kept delegates are drained after its chained alerts`() {
+        val task = AlertCleanupTask(
+            jobId = "workflow-1",
+            scope = CleanupScope.WORKFLOW,
+            alertIndex = "alerts",
+            alertHistoryIndex = "history",
+            survivingTriggerIds = emptyList(),
+            jobDeleted = true,
+            delegateMonitorIds = listOf("delegate-1"),
+            cursor = 41L,
+            failedAttempts = 2
+        )
+
+        assertEquals("workflow-1", task.routing)
+        val delegatePhase = task.nextPhase()!!
+        assertEquals(1, delegatePhase.phase)
+        assertEquals("A cursor is a _seq_no in one routing's shard, so it starts over", AlertCleanupTask.NO_CURSOR, delegatePhase.cursor)
+        assertEquals(0, delegatePhase.failedAttempts)
+        assertEquals("delegate-1", delegatePhase.routing)
+        val clauses = delegatePhase.query().filter().map { it as TermQueryBuilder }.associate { it.fieldName() to it.value() }
+        // Only the alerts the delegate raised in this workflow's runs; its standalone alerts carry an empty workflow id.
+        assertEquals(mapOf(Alert.WORKFLOW_ID_FIELD to "workflow-1", Alert.MONITOR_ID_FIELD to "delegate-1"), clauses)
+        assertNull("The last phase has no successor", delegatePhase.nextPhase())
+        assertEquals(listOf("workflow-1", "delegate-1"), task.remainingPhases().map { it.first })
     }
 
     fun `test surviving triggers are excluded from the drain`() {
