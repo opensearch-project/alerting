@@ -19,6 +19,7 @@ import org.opensearch.alerting.ResourceSharingUtils
 import org.opensearch.alerting.opensearchapi.addFilter
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.util.PluginClient
+import org.opensearch.alerting.util.SearchSourceCheck
 import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
@@ -79,6 +80,11 @@ class TransportSearchMonitorAction @Inject constructor(
             ?: recreateObject(request, namedWriteableRegistry) {
                 SearchMonitorRequest(it)
             }
+
+        SearchSourceCheck.refusal(transformedRequest.searchRequest.source())?.let {
+            actionListener.onFailure(AlertingException.wrap(it))
+            return
+        }
 
         val searchSourceBuilder = transformedRequest.searchRequest.source()
             .seqNoAndPrimaryTerm(true)
