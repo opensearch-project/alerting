@@ -121,7 +121,8 @@ class SecureSearchSourceRestApiIT : AlertingRestTestCase() {
                 to "query [more_like_this]",
             """{"query":{"wrapper":{"query":"eyJtYXRjaF9hbGwiOnt9fQ=="}}}""" to "query [wrapper]",
             """{"post_filter":{"terms":{"_id":{"index":"$TARGET","id":"team-a","path":"ids"}}}}""" to "source field [post_filter]",
-            """{"aggs":{"a":{"filter":{"terms":{"_id":{"index":"$TARGET","id":"team-a","path":"ids"}}}}}}""" to "a terms query with a lookup",
+            """{"aggs":{"a":{"filter":{"terms":{"_id":{"index":"$TARGET","id":"team-a","path":"ids"}}}}}}"""
+                to "a terms query with a lookup",
             """{"query":{"match_all":{}},"search_pipeline":{"request_processors":[{"filter_query":{"query":
             {"terms":{"_id":{"index":"$TARGET","id":"team-a","path":"ids"}}}}}]}}""" to "source field [search_pipeline]"
         )
