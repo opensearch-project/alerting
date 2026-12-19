@@ -227,7 +227,7 @@ class TransportDocLevelMonitorFanOutAction
 
             val queryToDocIds = mutableMapOf<DocLevelQuery, MutableSet<String>>()
             val inputRunResults = mutableMapOf<String, MutableSet<String>>()
-            val docsToQueries = mutableMapOf<String, MutableList<String>>()
+            val docsToQueries = mutableMapOf<DocIndexKey, MutableList<String>>()
             val transformedDocs = mutableListOf<Pair<String, TransformedDocDto>>()
             val findingIdToDocSource = mutableMapOf<String, MultiGetItemResponse>()
             val findingsToTriggeredQueries = mutableMapOf<String, List<DocLevelQuery>>()
@@ -323,6 +323,7 @@ class TransportDocLevelMonitorFanOutAction
                             executionId = executionId,
                             findingIdToDocSource,
                             findingsToTriggeredQueries = findingsToTriggeredQueries,
+                            concreteIndicesSeenSoFar = concreteIndicesSeenSoFar,
                             workflowRunContext = workflowRunContext
                         )
                     }
@@ -439,18 +440,17 @@ class TransportDocLevelMonitorFanOutAction
         trigger: DocumentLevelTrigger,
         monitor: Monitor,
         idQueryMap: Map<String, DocLevelQuery>,
-        docsToQueries: MutableMap<String, MutableList<String>>,
+        docsToQueries: MutableMap<DocIndexKey, MutableList<String>>,
         queryToDocIds: Map<DocLevelQuery, Set<String>>,
         dryrun: Boolean,
         executionId: String,
         findingIdToDocSource: MutableMap<String, MultiGetItemResponse>,
         findingsToTriggeredQueries: MutableMap<String, List<DocLevelQuery>>,
+        concreteIndicesSeenSoFar: List<String>,
         workflowRunContext: WorkflowRunContext?
     ): DocumentLevelTriggerRunResult {
         val triggerCtx = DocumentLevelTriggerExecutionContext(monitor, trigger)
         val triggerResult = triggerService.runDocLevelTrigger(monitor, trigger, queryToDocIds)
-
-        val triggerFindingDocPairs = mutableListOf<Pair<String, String>>()
 
         // TODO: Implement throttling for findings
         val findingToDocPairs = createFindings(
@@ -462,12 +462,10 @@ class TransportDocLevelMonitorFanOutAction
             findingsToTriggeredQueries
         )
 
-        findingToDocPairs.forEach {
-            // Only pick those entries whose docs have triggers associated with them
-            if (triggerResult.triggeredDocs.contains(it.second)) {
-                triggerFindingDocPairs.add(Pair(it.first, it.second))
-            }
-        }
+        // Only pick those entries whose docs have triggers associated with them.
+        // triggeredDocs holds legacy output labels; compare against them, never parse them.
+        val triggeredDocLabels = triggerResult.triggeredDocs.toHashSet()
+        val triggerFindingDocPairs = findingToDocPairs.filter { (_, key) -> key.legacyLabel() in triggeredDocLabels }
 
         val actionCtx = triggerCtx.copy(
             triggeredDocs = triggerResult.triggeredDocs,
@@ -479,7 +477,8 @@ class TransportDocLevelMonitorFanOutAction
             getDocSources(
                 findingToDocPairs = findingToDocPairs,
                 monitor = monitor,
-                findingIdToDocSource = findingIdToDocSource
+                findingIdToDocSource = findingIdToDocSource,
+                concreteIndicesSeenSoFar = concreteIndicesSeenSoFar
             )
 
         val alerts = mutableListOf<Alert>()
@@ -487,7 +486,7 @@ class TransportDocLevelMonitorFanOutAction
         triggerFindingDocPairs.forEach {
             val alert = alertService.composeDocLevelAlert(
                 listOf(it.first),
-                listOf(it.second),
+                listOf(it.second.legacyLabel()),
                 triggerCtx,
                 monitorResult.alertError() ?: triggerResult.alertError(),
                 executionId = executionId,
@@ -562,35 +561,32 @@ class TransportDocLevelMonitorFanOutAction
      */
     private suspend fun createFindings(
         monitor: Monitor,
-        docsToQueries: MutableMap<String, MutableList<String>>,
+        docsToQueries: MutableMap<DocIndexKey, MutableList<String>>,
         idQueryMap: Map<String, DocLevelQuery>,
         shouldCreateFinding: Boolean,
         workflowExecutionId: String? = null,
         findingsToTriggeredQueries: MutableMap<String, List<DocLevelQuery>> = mutableMapOf(),
-    ): List<Pair<String, String>> {
+    ): List<Pair<String, DocIndexKey>> {
 
-        val findingDocPairs = mutableListOf<Pair<String, String>>()
+        val findingDocPairs = mutableListOf<Pair<String, DocIndexKey>>()
         val findings = mutableListOf<Finding>()
         val indexRequests = mutableListOf<IndexRequest>()
 
-        docsToQueries.forEach {
-            val triggeredQueries = it.value.map { queryId -> idQueryMap[queryId]!! }
-
-            // Before the "|" is the doc id and after the "|" is the index
-            val docIndex = it.key.split("|")
+        docsToQueries.forEach { (key, queryIds) ->
+            val triggeredQueries = queryIds.map { queryId -> idQueryMap[queryId]!! }
 
             val finding = Finding(
                 id = UUID.randomUUID().toString(),
-                relatedDocIds = listOf(docIndex[0]),
-                correlatedDocIds = listOf(docIndex[0]),
+                relatedDocIds = listOf(key.docId),
+                correlatedDocIds = listOf(key.docId),
                 monitorId = monitor.id,
                 monitorName = monitor.name,
-                index = docIndex[1],
+                index = key.concreteIndex,
                 docLevelQueries = triggeredQueries,
                 timestamp = Instant.now(),
                 executionId = workflowExecutionId
             )
-            findingDocPairs.add(Pair(finding.id, it.key))
+            findingDocPairs.add(Pair(finding.id, key))
             findings.add(finding)
             findingsToTriggeredQueries[finding.id] = triggeredQueries
 
@@ -769,7 +765,7 @@ class TransportDocLevelMonitorFanOutAction
         indexExecutionCtx: IndexExecutionContext,
         monitorMetadata: MonitorMetadata,
         inputRunResults: MutableMap<String, MutableSet<String>>,
-        docsToQueries: MutableMap<String, MutableList<String>>,
+        docsToQueries: MutableMap<DocIndexKey, MutableList<String>>,
         monitorInputIndices: List<String>,
         concreteIndices: List<String>,
         fieldsToBeQueried: List<String>,
@@ -911,7 +907,7 @@ class TransportDocLevelMonitorFanOutAction
         monitorInputIndices: List<String>,
         concreteIndices: List<String>,
         inputRunResults: MutableMap<String, MutableSet<String>>,
-        docsToQueries: MutableMap<String, MutableList<String>>,
+        docsToQueries: MutableMap<DocIndexKey, MutableList<String>>,
         transformedDocs: MutableList<Pair<String, TransformedDocDto>>
     ) {
         try {
@@ -929,9 +925,9 @@ class TransportDocLevelMonitorFanOutAction
                 monitorInputIndices.forEach { id = id.replace("_${it}_${monitor.id}", "") }
                 val docIndices = hit.field("_percolator_document_slot").values.map { it.toString().toInt() }
                 docIndices.forEach { idx ->
-                    val docIndex = "${transformedDocs[idx].first}|${transformedDocs[idx].second.concreteIndexName}"
-                    inputRunResults.getOrPut(id) { mutableSetOf() }.add(docIndex)
-                    docsToQueries.getOrPut(docIndex) { mutableListOf() }.add(id)
+                    val key = DocIndexKey(transformedDocs[idx].first, transformedDocs[idx].second.concreteIndexName)
+                    inputRunResults.getOrPut(id) { mutableSetOf() }.add(key.legacyLabel())
+                    docsToQueries.getOrPut(key) { mutableListOf() }.add(id)
                 }
             }
             totalDocsQueriedStat += transformedDocs.size.toLong()
@@ -1244,30 +1240,33 @@ class TransportDocLevelMonitorFanOutAction
      * referenced for printing in the mustache template.
      */
     private suspend fun getDocSources(
-        findingToDocPairs: List<Pair<String, String>>,
+        findingToDocPairs: List<Pair<String, DocIndexKey>>,
         monitor: Monitor,
-        findingIdToDocSource: MutableMap<String, MultiGetItemResponse>
+        findingIdToDocSource: MutableMap<String, MultiGetItemResponse>,
+        concreteIndicesSeenSoFar: List<String>
     ) {
         val docFieldTags = parseSampleDocTags(monitor.triggers)
 
         // Perform mGet request in batches.
         findingToDocPairs.chunked(findingsIndexBatchSize).forEach { batch ->
             val request = MultiGetRequest()
-            val docIdToFindingId = mutableMapOf<String, String>()
+            val keyToFindingId = mutableMapOf<DocIndexKey, String>()
 
-            batch.forEach { (findingId, docIdAndIndex) ->
-                val docIdAndIndexSplit = docIdAndIndex.split("|")
-                val docId = docIdAndIndexSplit[0]
-                docIdToFindingId[docId] = findingId
-
-                val concreteIndex = docIdAndIndexSplit[1]
-                if (findingId.isNotEmpty() && docId.isNotEmpty() && concreteIndex.isNotEmpty()) {
-                    val docItem = MultiGetRequest.Item(concreteIndex, docId)
-                    if (docFieldTags.isNotEmpty())
-                        docItem.fetchSourceContext(FetchSourceContext(true, docFieldTags.toTypedArray(), emptyArray()))
-                    request.add(docItem)
+            batch.forEach { (findingId, key) ->
+                if (findingId.isEmpty() || key.docId.isEmpty() || key.concreteIndex.isEmpty()) return@forEach
+                // Only fetch from the monitor's resolved concrete input indices
+                if (key.concreteIndex !in concreteIndicesSeenSoFar) {
+                    log.warn("DocLevelMonitor ${monitor.id}: skipping mget for index not in monitor scope")
+                    return@forEach
                 }
+                keyToFindingId[key] = findingId
+                val docItem = MultiGetRequest.Item(key.concreteIndex, key.docId)
+                if (docFieldTags.isNotEmpty())
+                    docItem.fetchSourceContext(FetchSourceContext(true, docFieldTags.toTypedArray(), emptyArray()))
+                request.add(docItem)
             }
+
+            if (request.items.isEmpty()) return@forEach
 
             val startMget = System.currentTimeMillis()
             val response = client.suspendUntil { client.multiGet(request, it) }
@@ -1276,7 +1275,7 @@ class TransportDocLevelMonitorFanOutAction
                 "DocLevelMonitor ${monitor.id} mget retrieved [${response.responses.size}] documents. Took: ${mgetDuration}ms"
             )
             response.responses.forEach { item ->
-                val findingId = docIdToFindingId[item.id]
+                val findingId = keyToFindingId[DocIndexKey(item.id, item.index)]
                 if (findingId != null) {
                     findingIdToDocSource[findingId] = item
                 } else {
@@ -1396,4 +1395,16 @@ class TransportDocLevelMonitorFanOutAction
         var docId: String,
         var docSource: BytesReference
     )
+
+    /**
+     * Structured (docId, concreteIndex) key for a matched document. docId and concreteIndex are
+     * carried separately end-to-end and are never parsed out of a delimited string.
+     */
+    data class DocIndexKey(val docId: String, val concreteIndex: String) {
+        /**
+         * Legacy "<docId>|<index>" label, kept only for existing output fields (InputRunResults,
+         * triggeredDocs, alert related_doc_ids). Output-only: never parse it back.
+         */
+        fun legacyLabel(): String = "$docId|$concreteIndex"
+    }
 }
