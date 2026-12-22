@@ -22,6 +22,7 @@ import org.opensearch.commons.alerting.model.DataSources
 import org.opensearch.commons.alerting.model.DocLevelMonitorInput
 import org.opensearch.commons.alerting.model.DocLevelQuery
 import org.opensearch.commons.alerting.model.IntervalSchedule
+import org.opensearch.commons.alerting.model.Monitor
 import org.opensearch.commons.alerting.model.action.ActionExecutionPolicy
 import org.opensearch.commons.alerting.model.action.AlertCategory
 import org.opensearch.commons.alerting.model.action.PerAlertActionScope
@@ -1718,6 +1719,97 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
             foundDocIds.sorted()
         )
     }
+
+    fun `test document-level monitor scans an older index that joins an index-alias without a write index`() {
+        val aliasName = "test-alias-older-joins"
+        val trackedIndex = "test-alias-older-joins-b"
+        val newestIndex = "test-alias-older-joins-c"
+        val olderIndex = "test-alias-older-joins-a"
+        val mapping = """"properties": { "test_field": { "type": "keyword" } }"""
+        val now = System.currentTimeMillis()
+        fun createIndexAged(index: String, ageHours: Long) = createIndex(
+            index,
+            Settings.builder().put(IndexMetadata.SETTING_CREATION_DATE, now - TimeUnit.HOURS.toMillis(ageHours)).build(),
+            mapping
+        )
+        createIndexAged(trackedIndex, 2)
+        createIndexAged(newestIndex, 1)
+        updateIndexAliases(
+            """{ "add": { "index": "$trackedIndex", "alias": "$aliasName" } }""",
+            """{ "add": { "index": "$newestIndex", "alias": "$aliasName" } }"""
+        )
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasName)))
+        executeMonitor(monitor.id)
+
+        // The joining index was created before every tracked index.
+        createIndexAged(olderIndex, 3)
+        updateIndexAliases("""{ "add": { "index": "$olderIndex", "alias": "$aliasName" } }""")
+        executeMonitor(monitor.id)
+
+        val expectedDocIds = indexMatchingDocs(olderIndex, "after-join", 3) + indexMatchingDocs(trackedIndex, "control", 1)
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        assertEquals(expectedDocIds.sorted(), findingDocIds(monitor.id).sorted())
+    }
+
+    fun `test document-level monitor does not rescan indices another entry tracks`() {
+        val aliasWithoutWriteIndex = "test-shared-no-write-index"
+        val aliasWithWriteIndex = "test-shared-write-index"
+        val sharedIndex = "test-shared-x"
+        val otherSharedIndex = "test-shared-y"
+        val writeIndex = "test-shared-z"
+        val mapping = """"properties": { "test_field": { "type": "keyword" } }"""
+        val now = System.currentTimeMillis()
+        // The write index is older than the shared indices.
+        listOf(writeIndex to 3L, sharedIndex to 2L, otherSharedIndex to 1L).forEach { (index, ageHours) ->
+            createIndex(
+                index,
+                Settings.builder().put(IndexMetadata.SETTING_CREATION_DATE, now - TimeUnit.HOURS.toMillis(ageHours)).build(),
+                mapping
+            )
+        }
+        updateIndexAliases(
+            """{ "add": { "index": "$sharedIndex", "alias": "$aliasWithoutWriteIndex" } }""",
+            """{ "add": { "index": "$otherSharedIndex", "alias": "$aliasWithoutWriteIndex" } }""",
+            """{ "add": { "index": "$writeIndex", "alias": "$aliasWithoutWriteIndex" } }""",
+            """{ "add": { "index": "$sharedIndex", "alias": "$aliasWithWriteIndex" } }""",
+            """{ "add": { "index": "$otherSharedIndex", "alias": "$aliasWithWriteIndex" } }""",
+            """{ "add": { "index": "$writeIndex", "alias": "$aliasWithWriteIndex", "is_write_index": true } }"""
+        )
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasWithoutWriteIndex, aliasWithWriteIndex)))
+        executeMonitor(monitor.id)
+
+        val sharedDocIds = indexMatchingDocs(sharedIndex, "shared", 3)
+        executeMonitor(monitor.id)
+        val findingsAfterOneRun = findingDocIds(monitor.id).count { it in sharedDocIds }
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+        val findingsAfterThreeRuns = findingDocIds(monitor.id).count { it in sharedDocIds }
+
+        assertTrue("Every shared document must produce a finding", findingsAfterOneRun >= sharedDocIds.size)
+        assertEquals("Shared documents must not be rescanned on later runs", findingsAfterOneRun, findingsAfterThreeRuns)
+    }
+
+    private fun docLevelMonitorOn(indices: List<String>): Monitor {
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
+        return randomDocumentLevelMonitor(
+            enabled = false,
+            inputs = listOf(DocLevelMonitorInput("description", indices, listOf(docQuery))),
+            triggers = listOf(randomDocumentLevelTrigger(condition = ALWAYS_RUN))
+        )
+    }
+
+    private fun indexMatchingDocs(index: String, prefix: String, count: Int): List<String> =
+        (1..count).map {
+            indexDoc(index, "$prefix-$it", """{ "test_field": "us-west-2" }""")
+            "$prefix-$it|$index"
+        }
+
+    private fun findingDocIds(monitorId: String): List<String> =
+        searchFindings(mapOf("size" to "1000")).findings
+            .filter { it.finding.monitorId == monitorId }
+            .flatMap { it.finding.relatedDocIds.map { docId -> "$docId|${it.finding.index}" } }
 
     private fun updateIndexAliases(vararg actions: String) {
         val requestBody = """{ "actions": [ ${actions.joinToString(",")} ] }"""
