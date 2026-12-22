@@ -1724,6 +1724,50 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
         client().makeRequest("POST", "/_aliases", emptyMap(), StringEntity(requestBody, ContentType.APPLICATION_JSON))
     }
 
+    fun `test document-level monitor stops tracking other backing indices once index-alias gets a write index`() {
+        val aliasName = "test-alias-gets-write-index"
+        val indices = (1..3).map { "test-alias-gets-write-index-00000$it" }
+        val mapping = """"properties": { "test_field": { "type": "keyword" } }"""
+        val now = System.currentTimeMillis()
+        // Creation dates precede the monitor period: no index counts as created recently.
+        indices.forEachIndexed { i, index ->
+            createIndex(
+                index,
+                Settings.builder().put(IndexMetadata.SETTING_CREATION_DATE, now - TimeUnit.HOURS.toMillis(3L - i)).build(),
+                mapping
+            )
+            updateIndexAliases("""{ "add": { "index": "$index", "alias": "$aliasName" } }""")
+        }
+
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
+        val docLevelInput = DocLevelMonitorInput("description", listOf(aliasName), listOf(docQuery))
+        val monitor = createMonitor(
+            randomDocumentLevelMonitor(
+                enabled = false,
+                inputs = listOf(docLevelInput),
+                triggers = listOf(randomDocumentLevelTrigger(condition = ALWAYS_RUN))
+            )
+        )
+        // No write index: every backing index is tracked.
+        executeMonitor(monitor.id)
+
+        val testDoc = """{ "test_field": "us-west-2" }"""
+        val writeIndex = indices.last()
+        updateIndexAliases("""{ "add": { "index": "$writeIndex", "alias": "$aliasName", "is_write_index": true } }""")
+        executeMonitor(monitor.id)
+
+        // Only the write index is tracked now. Documents written directly to an older backing index are not scanned,
+        // and must never be scanned repeatedly from a stale run context.
+        indices.forEach { indexDoc(it, "after-write-index", testDoc) }
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        val foundDocIds = searchFindings(mapOf("size" to "100")).findings
+            .filter { it.finding.monitorId == monitor.id }
+            .flatMap { it.finding.relatedDocIds.map { docId -> "$docId|${it.finding.index}" } }
+        assertEquals(listOf("after-write-index|$writeIndex"), foundDocIds)
+    }
+
     fun `test document-level monitor when docs exist prior to monitor creation`() {
         // FIXME: Consider renaming this test case
         // Only new docs should create findings.

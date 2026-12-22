@@ -154,7 +154,7 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                     monitorCtx.clusterService!!,
                     monitorCtx.indexNameExpressionResolver!!
                 )
-                var lastWriteIndex: String? = null
+                var trackedIndices: List<String> = emptyList()
                 val isAliasOrDataStream = IndexUtils.isAlias(indexName, monitorCtx.clusterService!!.state()) ||
                     IndexUtils.isDataStream(indexName, monitorCtx.clusterService!!.state())
                 val writeIndex = if (isAliasOrDataStream) {
@@ -163,8 +163,7 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                 // Without a write index any backing index can receive documents: all are tracked, and newly tracked ones start at -1.
                 var scanNewBackingIndicesFromStart = false
                 if (isAliasOrDataStream) {
-                    val trackedIndices = concreteIndices.filter { lastRunContext.containsKey(it) }
-                    lastWriteIndex = trackedIndices.firstOrNull()
+                    trackedIndices = concreteIndices.filter { lastRunContext.containsKey(it) }
                     val oldestTrackedIndexCreationDate =
                         IndexUtils.getOldestCreationDate(trackedIndices, monitorCtx.clusterService!!.state())
                     if (oldestTrackedIndexCreationDate != null) {
@@ -212,7 +211,9 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                         if (writeIndex == null) {
                             updatedLastRunContext[concreteIndexName] = indexUpdatedRunContext
                         } else if (concreteIndexName == writeIndex) {
-                            updatedLastRunContext.remove(lastWriteIndex)
+                            // Only the write index is persisted. Drop every other tracked backing index, including those
+                            // tracked while the index-alias had no write index.
+                            trackedIndices.filter { it != writeIndex }.forEach { updatedLastRunContext.remove(it) }
                             updatedLastRunContext[concreteIndexName] = indexUpdatedRunContext
                         }
                     } else {
