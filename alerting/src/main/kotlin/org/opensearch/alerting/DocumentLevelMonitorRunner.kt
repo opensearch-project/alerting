@@ -148,25 +148,41 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
             val concreteIndicesSeenSoFar = mutableListOf<String>()
             val updatedIndexNames = mutableListOf<String>()
             val docLevelMonitorFanOutResponses: MutableList<DocLevelMonitorFanOutResponse> = mutableListOf()
+            // Entries in docLevelMonitorInput.indices share one run context. An index an entry persists must not be dropped
+            // because an index-alias with a write index in another entry also resolves to it.
+            val indicesToDrop = mutableSetOf<String>()
+            val indicesPersisted = mutableSetOf<String>()
             docLevelMonitorInput.indices.forEach { indexName ->
                 var concreteIndices = IndexUtils.resolveAllIndices(
                     listOf(indexName),
                     monitorCtx.clusterService!!,
                     monitorCtx.indexNameExpressionResolver!!
                 )
-                var lastWriteIndex: String? = null
-                if (IndexUtils.isAlias(indexName, monitorCtx.clusterService!!.state()) ||
+                var trackedIndices: List<String> = emptyList()
+                val isAliasOrDataStream = IndexUtils.isAlias(indexName, monitorCtx.clusterService!!.state()) ||
                     IndexUtils.isDataStream(indexName, monitorCtx.clusterService!!.state())
-                ) {
-                    lastWriteIndex = concreteIndices.find { lastRunContext.containsKey(it) }
-                    if (lastWriteIndex != null) {
-                        val lastWriteIndexCreationDate =
-                            IndexUtils.getCreationDateForIndex(lastWriteIndex, monitorCtx.clusterService!!.state())
-                        concreteIndices = IndexUtils.getNewestIndicesByCreationDate(
-                            concreteIndices,
-                            monitorCtx.clusterService!!.state(),
-                            lastWriteIndexCreationDate
-                        )
+                val writeIndex = if (isAliasOrDataStream) {
+                    IndexUtils.getWriteIndex(indexName, monitorCtx.clusterService!!.state())
+                } else null
+                // Without a write index any backing index can receive documents, so all are tracked, whatever their creation
+                // date. A backing index that is not tracked yet starts like any other index: at -1 if it was created since
+                // the last run, otherwise at its current global checkpoint. The runner cannot tell an index that joined the
+                // index-alias from one it dropped after a rollover, or from one that existed before the monitor, so
+                // scanning untracked indices from the start would produce duplicate or pre-existing findings.
+                if (isAliasOrDataStream) {
+                    trackedIndices = concreteIndices.filter { lastRunContext.containsKey(it) }
+                    if (writeIndex != null) {
+                        val oldestTrackedIndexCreationDate =
+                            IndexUtils.getOldestCreationDate(trackedIndices, monitorCtx.clusterService!!.state())
+                        if (oldestTrackedIndexCreationDate != null) {
+                            concreteIndices = IndexUtils.getNewestIndicesByCreationDate(
+                                concreteIndices,
+                                monitorCtx.clusterService!!.state(),
+                                oldestTrackedIndexCreationDate
+                            )
+                            // Never filter out the write index, even if it is older than every tracked index.
+                            if (writeIndex !in concreteIndices) concreteIndices = concreteIndices + writeIndex
+                        }
                     }
                 }
                 concreteIndicesSeenSoFar.addAll(concreteIndices)
@@ -198,18 +214,16 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                     // Drop shards the index no longer has (it was recreated or restored with fewer shards). Keeping them
                     // would send searches to shard ids that do not exist on every run.
                     indexUpdatedRunContext.keys.removeIf { key -> key.toIntOrNull()?.let { it >= shardCount } ?: false }
-                    if (IndexUtils.isAlias(indexName, monitorCtx.clusterService!!.state()) ||
-                        IndexUtils.isDataStream(indexName, monitorCtx.clusterService!!.state())
-                    ) {
-                        if (concreteIndexName == IndexUtils.getWriteIndex(
-                                indexName,
-                                monitorCtx.clusterService!!.state()
-                            )
-                        ) {
-                            updatedLastRunContext.remove(lastWriteIndex)
+                    if (isAliasOrDataStream && writeIndex != null) {
+                        if (concreteIndexName == writeIndex) {
+                            // Only the write index is persisted. The other tracked backing indices, including those
+                            // tracked while the index-alias had no write index, are dropped after every entry has run.
+                            indicesToDrop.addAll(trackedIndices.filter { it != writeIndex })
+                            indicesPersisted.add(concreteIndexName)
                             updatedLastRunContext[concreteIndexName] = indexUpdatedRunContext
                         }
                     } else {
+                        indicesPersisted.add(concreteIndexName)
                         updatedLastRunContext[concreteIndexName] = indexUpdatedRunContext
                     }
 
@@ -408,6 +422,7 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                     docLevelMonitorFanOutResponses.addAll(responses)
                 }
             }
+            (indicesToDrop - indicesPersisted).forEach { updatedLastRunContext.remove(it) }
 
             val isFanOutSuccessful = checkAndThrowExceptionIfAllFanOutsFailed(docLevelMonitorFanOutResponses)
             if (isFanOutSuccessful != null) {

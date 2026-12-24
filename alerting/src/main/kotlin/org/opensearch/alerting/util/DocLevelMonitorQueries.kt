@@ -273,18 +273,22 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
                 monitorCtx.clusterService!!,
                 monitorCtx.indexNameExpressionResolver!!
             )
-            if (IndexUtils.isAlias(indexName, monitorCtx.clusterService!!.state()) ||
-                IndexUtils.isDataStream(indexName, monitorCtx.clusterService!!.state())
-            ) {
-                val lastWriteIndex = concreteIndices.find { monitorMetadata.lastRunContext.containsKey(it) }
-                if (lastWriteIndex != null) {
-                    val lastWriteIndexCreationDate =
-                        IndexUtils.getCreationDateForIndex(lastWriteIndex, monitorCtx.clusterService!!.state())
+            // getWriteIndex returns null for anything but an index-alias or data stream with a write index. An index-alias
+            // without a write index keeps every backing index, so none are filtered out by creation date.
+            val writeIndex = IndexUtils.getWriteIndex(indexName, monitorCtx.clusterService!!.state())
+            if (writeIndex != null) {
+                val oldestTrackedIndexCreationDate = IndexUtils.getOldestCreationDate(
+                    concreteIndices.filter { monitorMetadata.lastRunContext.containsKey(it) },
+                    monitorCtx.clusterService!!.state()
+                )
+                if (oldestTrackedIndexCreationDate != null) {
                     concreteIndices = IndexUtils.getNewestIndicesByCreationDate(
                         concreteIndices,
                         monitorCtx.clusterService!!.state(),
-                        lastWriteIndexCreationDate
+                        oldestTrackedIndexCreationDate
                     )
+                    // Never filter out the write index, even if it is older than every tracked index. Same rule as the runner.
+                    if (writeIndex !in concreteIndices) concreteIndices = concreteIndices + writeIndex
                 }
             }
             val updatedIndexName = indexName.replace("*", "_")
