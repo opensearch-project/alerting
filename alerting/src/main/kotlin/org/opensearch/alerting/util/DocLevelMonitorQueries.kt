@@ -275,7 +275,8 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
             )
             // getWriteIndex returns null for anything but an index-alias or data stream with a write index. An index-alias
             // without a write index keeps every backing index, so none are filtered out by creation date.
-            if (IndexUtils.getWriteIndex(indexName, monitorCtx.clusterService!!.state()) != null) {
+            val writeIndex = IndexUtils.getWriteIndex(indexName, monitorCtx.clusterService!!.state())
+            if (writeIndex != null) {
                 val oldestTrackedIndexCreationDate = IndexUtils.getOldestCreationDate(
                     concreteIndices.filter { monitorMetadata.lastRunContext.containsKey(it) },
                     monitorCtx.clusterService!!.state()
@@ -286,6 +287,8 @@ class DocLevelMonitorQueries(private val client: Client, private val clusterServ
                         monitorCtx.clusterService!!.state(),
                         oldestTrackedIndexCreationDate
                     )
+                    // Never filter out the write index, even if it is older than every tracked index. Same rule as the runner.
+                    if (writeIndex !in concreteIndices) concreteIndices = concreteIndices + writeIndex
                 }
             }
             val updatedIndexName = indexName.replace("*", "_")

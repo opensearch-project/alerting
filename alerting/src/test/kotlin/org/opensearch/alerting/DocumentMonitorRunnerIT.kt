@@ -1943,6 +1943,54 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
         assertTrue("Documents written before the monitor produced findings: $foundDocIds", foundDocIds.none { it in existingDocIds })
     }
 
+    fun `test document-level monitor scans an older index that becomes the write index of an index-alias`() {
+        val aliasName = "test-alias-older-write-index"
+        val olderIndex = "test-alias-older-write-index-a"
+        val trackedIndices = listOf("test-alias-older-write-index-b", "test-alias-older-write-index-c")
+        // The future write index was created before every index the monitor tracks.
+        createIndexAgedHours(olderIndex, 3)
+        createIndexAgedHours(trackedIndices[0], 2)
+        createIndexAgedHours(trackedIndices[1], 1)
+        updateIndexAliases(*trackedIndices.map { """{ "add": { "index": "$it", "alias": "$aliasName" } }""" }.toTypedArray())
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasName)))
+        // No write index: both backing indices are tracked.
+        executeMonitor(monitor.id)
+
+        updateIndexAliases("""{ "add": { "index": "$olderIndex", "alias": "$aliasName", "is_write_index": true } }""")
+        executeMonitor(monitor.id)
+        val expectedDocIds = indexMatchingDocs(olderIndex, "after-write-index", 3)
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        assertEquals(expectedDocIds.sorted(), findingDocIds(monitor.id).sorted())
+    }
+
+    fun `test document-level monitor scans an older index the write flag moves back to`() {
+        val aliasName = "test-alias-write-flag-moves-back"
+        val olderIndex = "test-alias-write-flag-moves-back-a"
+        val writeIndex = "test-alias-write-flag-moves-back-b"
+        createIndexAgedHours(olderIndex, 2)
+        createIndexAgedHours(writeIndex, 1)
+        updateIndexAliases(
+            """{ "add": { "index": "$olderIndex", "alias": "$aliasName", "is_write_index": false } }""",
+            """{ "add": { "index": "$writeIndex", "alias": "$aliasName", "is_write_index": true } }"""
+        )
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasName)))
+        executeMonitor(monitor.id)
+
+        // One request moves the write flag back to the older index.
+        updateIndexAliases(
+            """{ "add": { "index": "$olderIndex", "alias": "$aliasName", "is_write_index": true } }""",
+            """{ "add": { "index": "$writeIndex", "alias": "$aliasName", "is_write_index": false } }"""
+        )
+        executeMonitor(monitor.id)
+        val expectedDocIds = indexMatchingDocs(olderIndex, "after-write-flag-moved", 3)
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        assertEquals(expectedDocIds.sorted(), findingDocIds(monitor.id).sorted())
+    }
+
     private fun createIndexAgedHours(index: String, ageHours: Long) = createIndex(
         index,
         Settings.builder()

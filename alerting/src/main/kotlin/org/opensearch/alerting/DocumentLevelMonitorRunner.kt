@@ -180,6 +180,8 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                                 monitorCtx.clusterService!!.state(),
                                 oldestTrackedIndexCreationDate
                             )
+                            // Never filter out the write index, even if it is older than every tracked index.
+                            if (writeIndex !in concreteIndices) concreteIndices = concreteIndices + writeIndex
                         }
                     }
                 }
