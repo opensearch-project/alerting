@@ -164,14 +164,14 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                 val writeIndex = if (isAliasOrDataStream) {
                     IndexUtils.getWriteIndex(indexName, monitorCtx.clusterService!!.state())
                 } else null
-                // Without a write index any backing index can receive documents: all are tracked, whatever their creation
-                // date, and newly tracked ones start at -1.
-                var scanNewBackingIndicesFromStart = false
+                // Without a write index any backing index can receive documents, so all are tracked, whatever their creation
+                // date. A backing index that is not tracked yet starts like any other index: at -1 if it was created since
+                // the last run, otherwise at its current global checkpoint. The runner cannot tell an index that joined the
+                // index-alias from one it dropped after a rollover, or from one that existed before the monitor, so
+                // scanning untracked indices from the start would produce duplicate or pre-existing findings.
                 if (isAliasOrDataStream) {
                     trackedIndices = concreteIndices.filter { lastRunContext.containsKey(it) }
-                    if (writeIndex == null) {
-                        scanNewBackingIndicesFromStart = trackedIndices.isNotEmpty()
-                    } else {
+                    if (writeIndex != null) {
                         val oldestTrackedIndexCreationDate =
                             IndexUtils.getOldestCreationDate(trackedIndices, monitorCtx.clusterService!!.state())
                         if (oldestTrackedIndexCreationDate != null) {
@@ -200,10 +200,7 @@ class DocumentLevelMonitorRunner : MonitorRunner() {
                             periodEnd,
                             monitorCtx.clusterService!!.state().metadata.index(concreteIndexName)
                         )
-                        MonitorMetadataService.createRunContextForIndex(
-                            concreteIndexName,
-                            isIndexCreatedRecently || scanNewBackingIndicesFromStart
-                        )
+                        MonitorMetadataService.createRunContextForIndex(concreteIndexName, isIndexCreatedRecently)
                     }
                     val shardCount: Int = getShardsCount(monitorCtx.clusterService!!, concreteIndexName)
                     // Prepare updatedLastRunContext for each index

@@ -1684,10 +1684,10 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
 
         val testDoc = """{ "test_field": "us-west-2" }"""
         val expectedDocIds = mutableListOf<String>()
-        fun indexDocs(index: String, prefix: String) {
+        fun indexDocs(index: String, prefix: String, expectFindings: Boolean = true) {
             (1..3).forEach {
                 indexDoc(index, "$prefix-$it", testDoc)
-                expectedDocIds.add("$prefix-$it|$index")
+                if (expectFindings) expectedDocIds.add("$prefix-$it|$index")
             }
         }
 
@@ -1699,7 +1699,9 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
             Settings.builder().put(IndexMetadata.SETTING_CREATION_DATE, now - TimeUnit.HOURS.toMillis(1)).build(),
             mapping
         )
-        indexDocs(secondIndex, "before-join")
+        // An index that is not created recently starts at its global checkpoint when it joins, like any other index the
+        // monitor starts tracking, so documents written before it joined do not produce findings.
+        indexDocs(secondIndex, "before-join", expectFindings = false)
         updateIndexAliases("""{ "add": { "index": "$secondIndex", "alias": "$aliasName" } }""")
         executeMonitor(monitor.id)
 
@@ -1790,6 +1792,164 @@ class DocumentMonitorRunnerIT : AlertingRestTestCase() {
         assertTrue("Every shared document must produce a finding", findingsAfterOneRun >= sharedDocIds.size)
         assertEquals("Shared documents must not be rescanned on later runs", findingsAfterOneRun, findingsAfterThreeRuns)
     }
+
+    fun `test index-alias that loses its write index does not rescan former write indices`() {
+        val aliasName = "test-alias-loses-write-index"
+        val indices = (1..4).map { "test-alias-loses-write-index-00000$it" }
+        indices.forEachIndexed { i, index -> createIndexAgedHours(index, 5L - i) }
+        updateIndexAliases("""{ "add": { "index": "${indices[0]}", "alias": "$aliasName", "is_write_index": true } }""")
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasName)))
+        executeMonitor(monitor.id)
+
+        val expectedDocIds = mutableListOf<String>()
+        indices.forEachIndexed { i, index ->
+            if (i > 0) {
+                updateIndexAliases(
+                    """{ "add": { "index": "${indices[i - 1]}", "alias": "$aliasName", "is_write_index": false } }""",
+                    """{ "add": { "index": "$index", "alias": "$aliasName", "is_write_index": true } }"""
+                )
+                executeMonitor(monitor.id)
+            }
+            expectedDocIds += indexMatchingDocs(index, "doc-$i", 3)
+            executeMonitor(monitor.id)
+        }
+        updateIndexAliases("""{ "add": { "index": "${indices.last()}", "alias": "$aliasName", "is_write_index": false } }""")
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        assertEquals("Every document must produce exactly one finding", expectedDocIds.sorted(), findingDocIds(monitor.id).sorted())
+    }
+
+    fun `test write flag moved in two separate requests does not rescan older indices`() {
+        val aliasName = "test-alias-two-step-move"
+        val (a, b, c) = listOf("a", "b", "c").map { "test-alias-two-step-move-$it" }
+        createIndexAgedHours(a, 3)
+        createIndexAgedHours(b, 2)
+        createIndexAgedHours(c, 1)
+        updateIndexAliases("""{ "add": { "index": "$a", "alias": "$aliasName", "is_write_index": true } }""")
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasName)))
+        executeMonitor(monitor.id)
+        val expectedDocIds = indexMatchingDocs(a, "a", 3).toMutableList()
+        executeMonitor(monitor.id)
+        updateIndexAliases(
+            """{ "add": { "index": "$a", "alias": "$aliasName", "is_write_index": false } }""",
+            """{ "add": { "index": "$b", "alias": "$aliasName", "is_write_index": true } }"""
+        )
+        executeMonitor(monitor.id)
+        expectedDocIds += indexMatchingDocs(b, "b", 3)
+        executeMonitor(monitor.id)
+        updateIndexAliases("""{ "add": { "index": "$b", "alias": "$aliasName", "is_write_index": false } }""")
+        executeMonitor(monitor.id) // A run lands between the two requests.
+        updateIndexAliases("""{ "add": { "index": "$c", "alias": "$aliasName", "is_write_index": true } }""")
+        executeMonitor(monitor.id)
+        expectedDocIds += indexMatchingDocs(c, "c", 3)
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        assertEquals("Every document must produce exactly one finding", expectedDocIds.sorted(), findingDocIds(monitor.id).sorted())
+    }
+
+    fun `test index-alias that loses its write index does not run actions again for alerted documents`() {
+        val aliasName = "test-alias-loses-write-index-actions"
+        val (a, b) = listOf("a", "b").map { "test-alias-loses-write-index-actions-$it" }
+        createIndexAgedHours(a, 2)
+        createIndexAgedHours(b, 1)
+        updateIndexAliases("""{ "add": { "index": "$a", "alias": "$aliasName", "is_write_index": true } }""")
+        val action = randomAction(template = randomTemplateScript("Hello {{ctx.monitor.name}}"), destinationId = createDestination().id)
+        val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
+        val monitor = createMonitor(
+            randomDocumentLevelMonitor(
+                enabled = false,
+                inputs = listOf(DocLevelMonitorInput("description", listOf(aliasName), listOf(docQuery))),
+                triggers = listOf(randomDocumentLevelTrigger(condition = ALWAYS_RUN, actions = listOf(action)))
+            )
+        )
+        executeMonitor(monitor.id)
+        indexMatchingDocs(a, "a", 3)
+        executeMonitor(monitor.id)
+        updateIndexAliases(
+            """{ "add": { "index": "$a", "alias": "$aliasName", "is_write_index": false } }""",
+            """{ "add": { "index": "$b", "alias": "$aliasName", "is_write_index": true } }"""
+        )
+        executeMonitor(monitor.id)
+        updateIndexAliases("""{ "add": { "index": "$b", "alias": "$aliasName", "is_write_index": false } }""")
+
+        @Suppress("UNCHECKED_CAST")
+        val triggerResults = entityAsMap(executeMonitor(monitor.id))["trigger_results"] as Map<String, Map<String, Any>>
+        val actionsRun = triggerResults.values.sumOf { ((it["action_results"] as Map<String, Any>?) ?: emptyMap()).size }
+        assertEquals("Actions must not run again for documents already alerted on", 0, actionsRun)
+    }
+
+    fun `test rollover API does not rescan older backing indices`() {
+        val aliasName = "test-alias-rollover-api"
+        val mapping = """"properties": { "test_field": { "type": "keyword" } }"""
+        createIndex("$aliasName-000001", Settings.EMPTY, mapping)
+        updateIndexAliases("""{ "add": { "index": "$aliasName-000001", "alias": "$aliasName", "is_write_index": true } }""")
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasName)))
+        executeMonitor(monitor.id)
+        val expectedDocIds = indexMatchingDocs("$aliasName-000001", "gen-1", 3).toMutableList()
+        executeMonitor(monitor.id)
+        for (gen in 2..3) {
+            client().makeRequest(
+                "POST",
+                "/$aliasName/_rollover",
+                emptyMap(),
+                StringEntity("""{ "mappings": { $mapping } }""", ContentType.APPLICATION_JSON)
+            )
+            expectedDocIds += indexMatchingDocs("$aliasName-00000$gen", "gen-$gen", 3)
+            executeMonitor(monitor.id)
+        }
+        executeMonitor(monitor.id)
+
+        assertEquals("Every document must produce exactly one finding", expectedDocIds.sorted(), findingDocIds(monitor.id).sorted())
+    }
+
+    fun `test new monitor with an index and an index-alias over it does not alert on existing documents`() {
+        val aliasName = "test-overlap-index-and-alias"
+        val (x, y) = listOf("x", "y").map { "test-overlap-index-and-alias-$it" }
+        createIndexAgedHours(x, 2)
+        createIndexAgedHours(y, 1)
+        updateIndexAliases(
+            """{ "add": { "index": "$x", "alias": "$aliasName" } }""",
+            """{ "add": { "index": "$y", "alias": "$aliasName" } }"""
+        )
+        val existingDocIds = indexMatchingDocs(y, "before-monitor", 3)
+        val monitor = createMonitor(docLevelMonitorOn(listOf(x, aliasName)))
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        val foundDocIds = findingDocIds(monitor.id)
+        assertTrue("Documents written before the monitor produced findings: $foundDocIds", foundDocIds.none { it in existingDocIds })
+    }
+
+    fun `test new monitor with two index-aliases sharing an index does not alert on existing documents`() {
+        val (aliasA, aliasB) = listOf("a", "b").map { "test-overlap-two-aliases-$it" }
+        val (x, w, y) = listOf("x", "w", "y").map { "test-overlap-two-aliases-idx-$it" }
+        createIndexAgedHours(x, 3)
+        createIndexAgedHours(w, 2)
+        createIndexAgedHours(y, 1)
+        updateIndexAliases(
+            """{ "add": { "index": "$x", "alias": "$aliasA" } }""",
+            """{ "add": { "index": "$w", "alias": "$aliasA" } }""",
+            """{ "add": { "index": "$x", "alias": "$aliasB" } }""",
+            """{ "add": { "index": "$y", "alias": "$aliasB" } }"""
+        )
+        val existingDocIds = indexMatchingDocs(y, "before-monitor", 3)
+        val monitor = createMonitor(docLevelMonitorOn(listOf(aliasA, aliasB)))
+        executeMonitor(monitor.id)
+        executeMonitor(monitor.id)
+
+        val foundDocIds = findingDocIds(monitor.id)
+        assertTrue("Documents written before the monitor produced findings: $foundDocIds", foundDocIds.none { it in existingDocIds })
+    }
+
+    private fun createIndexAgedHours(index: String, ageHours: Long) = createIndex(
+        index,
+        Settings.builder()
+            .put(IndexMetadata.SETTING_CREATION_DATE, System.currentTimeMillis() - TimeUnit.HOURS.toMillis(ageHours))
+            .build(),
+        """"properties": { "test_field": { "type": "keyword" } }"""
+    )
 
     private fun docLevelMonitorOn(indices: List<String>): Monitor {
         val docQuery = DocLevelQuery(query = "test_field:\"us-west-2\"", name = "3", fields = listOf())
