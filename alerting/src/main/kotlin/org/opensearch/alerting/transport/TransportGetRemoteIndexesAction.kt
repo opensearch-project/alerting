@@ -132,6 +132,7 @@ class TransportGetRemoteIndexesAction @Inject constructor(
                             } catch (e: Exception) {
                                 log.error("Failed to retrieve indexes for request $request", e)
                                 actionListener.onFailure(AlertingException.wrap(e))
+                                return@withContext
                             }
 
                             val resolvedIndexes: MutableList<String> = mutableListOf()
@@ -152,6 +153,7 @@ class TransportGetRemoteIndexesAction @Inject constructor(
                                 } catch (e: Exception) {
                                     log.error("Failed to retrieve health statuses for request $request", e)
                                     actionListener.onFailure(AlertingException.wrap(e))
+                                    return@withContext
                                 }
                                 val endTime = Instant.now()
                                 val latency = Duration.between(startTime, endTime).toMillis()
@@ -163,6 +165,7 @@ class TransportGetRemoteIndexesAction @Inject constructor(
                                     } catch (e: Exception) {
                                         log.error("Failed to retrieve mappings for request $request", e)
                                         actionListener.onFailure(AlertingException.wrap(e))
+                                        return@withContext
                                     }
                                 }
 
