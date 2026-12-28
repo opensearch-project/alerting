@@ -11,6 +11,7 @@ import org.junit.Before
 import org.mockito.Mockito
 import org.mockito.Mockito.verify
 import org.opensearch.OpenSearchStatusException
+import org.opensearch.action.admin.indices.resolve.ResolveIndexAction
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
 import org.opensearch.action.support.ActionFilters
@@ -31,6 +32,7 @@ import org.opensearch.alerting.alertingPluginSettings
 import org.opensearch.alerting.core.ScheduledJobIndices
 import org.opensearch.alerting.core.lock.LockService
 import org.opensearch.alerting.util.DocLevelMonitorQueries
+import org.opensearch.cluster.ClusterName
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -440,6 +442,79 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
         invokeDoExecute(action, request, listener)
 
         assertMethodNotAllowed(listener)
+    }
+
+    fun `test get remote indexes failure does not stop later requests`() {
+        val settings = Settings.builder()
+            .put("plugins.alerting.cross_cluster_monitoring_enabled", true)
+            .build()
+        val settingSet = hashSetOf<Setting<*>>()
+        settingSet.addAll(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        settingSet.addAll(alertingPluginSettings())
+        val clusterSettings = ClusterSettings(settings, settingSet)
+        whenever(clusterService.clusterSettings).thenReturn(clusterSettings)
+        whenever(clusterService.clusterName).thenReturn(ClusterName("local"))
+
+        val indicesClient = Mockito.mock(org.opensearch.transport.client.IndicesAdminClient::class.java)
+        whenever(client.admin().indices()).thenReturn(indicesClient)
+        val resolvedIndex = Mockito.mock(ResolveIndexAction.ResolvedIndex::class.java)
+        whenever(resolvedIndex.name).thenReturn("unknown:index*")
+        val resolveResponse = Mockito.mock(ResolveIndexAction.Response::class.java)
+        whenever(resolveResponse.indices).thenReturn(listOf(resolvedIndex))
+        whenever(resolveResponse.aliases).thenReturn(emptyList())
+        Mockito.doAnswer { invocation ->
+            val listener = invocation.arguments[1] as ActionListener<ResolveIndexAction.Response>
+            listener.onResponse(resolveResponse)
+            null
+        }.`when`(indicesClient).resolveIndex(
+            org.mockito.ArgumentMatchers.any(ResolveIndexAction.Request::class.java),
+            org.mockito.ArgumentMatchers.any()
+        )
+        Mockito.doThrow(IllegalArgumentException("unknown cluster"))
+            .`when`(client).getRemoteClusterClient("unknown")
+
+        val action = TransportGetRemoteIndexesAction(
+            transportService, client, actionFilters, xContentRegistry, clusterService, settings
+        )
+        val request = GetRemoteIndexesRequest(listOf("unknown:index*"), false)
+        @Suppress("UNCHECKED_CAST")
+        val firstListener = Mockito.mock(ActionListener::class.java) as ActionListener<GetRemoteIndexesResponse>
+        @Suppress("UNCHECKED_CAST")
+        val secondListener = Mockito.mock(ActionListener::class.java) as ActionListener<GetRemoteIndexesResponse>
+
+        invokeDoExecute(action, request, firstListener)
+        verify(firstListener, Mockito.timeout(2000)).onFailure(Mockito.any(Exception::class.java))
+
+        invokeDoExecute(action, request, secondListener)
+        verify(secondListener, Mockito.timeout(2000)).onFailure(Mockito.any(Exception::class.java))
+    }
+
+    fun `test get remote indexes answers once when resolving fails`() {
+        val settings = Settings.builder()
+            .put("plugins.alerting.cross_cluster_monitoring_enabled", true)
+            .build()
+        val settingSet = hashSetOf<Setting<*>>()
+        settingSet.addAll(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        settingSet.addAll(alertingPluginSettings())
+        whenever(clusterService.clusterSettings).thenReturn(ClusterSettings(settings, settingSet))
+        whenever(clusterService.clusterName).thenReturn(ClusterName("local"))
+
+        val indicesClient = Mockito.mock(org.opensearch.transport.client.IndicesAdminClient::class.java)
+        whenever(client.admin().indices()).thenReturn(indicesClient)
+        Mockito.doThrow(IllegalStateException("resolve failed")).`when`(indicesClient).resolveIndex(
+            org.mockito.ArgumentMatchers.any(ResolveIndexAction.Request::class.java),
+            org.mockito.ArgumentMatchers.any()
+        )
+
+        val action = TransportGetRemoteIndexesAction(
+            transportService, client, actionFilters, xContentRegistry, clusterService, settings
+        )
+        @Suppress("UNCHECKED_CAST")
+        val listener = Mockito.mock(ActionListener::class.java) as ActionListener<GetRemoteIndexesResponse>
+        invokeDoExecute(action, GetRemoteIndexesRequest(listOf("unknown:index*"), false), listener)
+
+        verify(listener, Mockito.timeout(2000)).onFailure(Mockito.any(Exception::class.java))
+        verify(listener, Mockito.after(500).never()).onResponse(Mockito.any())
     }
 
     fun `test get remote indexes blocked when multi-tenancy enabled`() {
