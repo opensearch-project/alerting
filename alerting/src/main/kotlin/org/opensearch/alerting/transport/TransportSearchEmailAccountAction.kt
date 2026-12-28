@@ -14,6 +14,7 @@ import org.opensearch.alerting.action.SearchEmailAccountAction
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
 import org.opensearch.alerting.util.DestinationType
+import org.opensearch.alerting.util.SearchSourceCheck
 import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
@@ -44,6 +45,11 @@ class TransportSearchEmailAccountAction @Inject constructor(
     }
 
     override fun doExecute(task: Task, searchRequest: SearchRequest, actionListener: ActionListener<SearchResponse>) {
+
+        SearchSourceCheck.refusal(searchRequest.source())?.let {
+            actionListener.onFailure(AlertingException.wrap(it))
+            return
+        }
 
         if (multiTenancyEnabled) {
             actionListener.onFailure(

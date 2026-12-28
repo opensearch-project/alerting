@@ -22,6 +22,7 @@ import org.opensearch.alerting.alerts.AlertIndices.Companion.ALL_ALERT_INDEX_PAT
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.util.MAX_SEARCH_SIZE
+import org.opensearch.alerting.util.SearchSourceCheck
 import org.opensearch.alerting.util.suspendAsCaller
 import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
@@ -97,6 +98,11 @@ class TransportSearchAlertingCommentAction @Inject constructor(
             ?: recreateObject(request, namedWriteableRegistry) {
                 SearchCommentRequest(it)
             }
+
+        SearchSourceCheck.refusal(transformedRequest.searchRequest.source())?.let {
+            actionListener.onFailure(AlertingException.wrap(it))
+            return
+        }
 
         val searchSourceBuilder = transformedRequest.searchRequest.source()
             .seqNoAndPrimaryTerm(true)
