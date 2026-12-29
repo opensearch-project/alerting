@@ -15,7 +15,10 @@ import org.opensearch.alerting.alertingPluginSettings
 import org.opensearch.alerting.core.ScheduledJobIndices
 import org.opensearch.alerting.service.ExternalSchedulerService
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.alerting.util.DocLevelMonitorQueries
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -23,7 +26,6 @@ import org.opensearch.common.settings.Settings
 import org.opensearch.common.util.concurrent.ThreadContext
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry
 import org.opensearch.core.xcontent.NamedXContentRegistry
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.test.OpenSearchTestCase
 import org.opensearch.threadpool.ThreadPool
 import org.opensearch.transport.TransportService
@@ -77,7 +79,9 @@ class TransportIndexMonitorActionTests : OpenSearchTestCase() {
             settings,
             Mockito.mock(NamedXContentRegistry::class.java),
             Mockito.mock(NamedWriteableRegistry::class.java),
-            Mockito.mock(SdkClient::class.java)
+            Mockito.mock(AlertingPluginClient::class.java),
+            Mockito.mock(PluginSdkClient::class.java),
+            Mockito.mock(DataSourceClient::class.java)
         )
     }
 

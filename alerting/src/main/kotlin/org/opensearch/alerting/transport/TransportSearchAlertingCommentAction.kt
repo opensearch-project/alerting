@@ -21,9 +21,10 @@ import org.opensearch.alerting.ResourceSharingUtils
 import org.opensearch.alerting.alerts.AlertIndices.Companion.ALL_ALERT_INDEX_PATTERN
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.MAX_SEARCH_SIZE
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.suspendAsCaller
-import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -47,7 +48,6 @@ import org.opensearch.core.xcontent.XContentParser
 import org.opensearch.core.xcontent.XContentParserUtils
 import org.opensearch.index.query.BoolQueryBuilder
 import org.opensearch.index.query.QueryBuilders
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.remote.metadata.client.SearchDataObjectRequest
 import org.opensearch.remote.metadata.common.SdkClientUtils
 import org.opensearch.search.builder.SearchSourceBuilder
@@ -65,7 +65,8 @@ class TransportSearchAlertingCommentAction @Inject constructor(
     clusterService: ClusterService,
     actionFilters: ActionFilters,
     val namedWriteableRegistry: NamedWriteableRegistry,
-    val sdkClient: SdkClient
+    val pluginClient: AlertingPluginClient,
+    val pluginSdkClient: PluginSdkClient
 ) : HandledTransportAction<ActionRequest, SearchResponse>(
     AlertingActions.SEARCH_COMMENTS_ACTION_NAME, transportService, actionFilters, ::SearchRequest
 ),
@@ -110,15 +111,16 @@ class TransportSearchAlertingCommentAction @Inject constructor(
 
         val user = readUserFromThreadContext(client)
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        // Capture the caller's context before stashing. The resource-sharing client resolves the
-        // caller's accessible monitors from the authenticated-user header in ThreadContext; if we
-        // ran that under the stashed (empty) context it would see no user and return no resources,
-        // yielding zero comments. Restore this around the [getAccessibleResourceIds] call while
-        // keeping the actual comments-index search running under the stashed (plugin) context.
+        // The resource-sharing client resolves the caller's accessible monitors from the authenticated-user header in
+        // ThreadContext, which the coroutine worker does not hold. Restore this around the [getAccessibleResourceIds]
+        // call; the alert and comment searches run as the plugin subject.
         val storedContext = client.threadPool().threadContext.newStoredContext(false)
-        client.threadPool().threadContext.stashContext().use {
-            scope.launch(TenantContext(tenantId)) {
+        scope.launch(TenantContext(tenantId)) {
+            // A failure of a call as the plugin subject must reach the caller, not end the coroutine
+            try {
                 resolve(transformedRequest, actionListener, user, storedContext)
+            } catch (e: Exception) {
+                actionListener.onFailure(AlertingException.wrap(e))
             }
         }
     }
@@ -175,7 +177,7 @@ class TransportSearchAlertingCommentAction @Inject constructor(
             .searchSourceBuilder(searchRequest.source())
             .build()
 
-        sdkClient.searchDataObjectAsync(sdkSearchRequest).whenComplete { response, throwable ->
+        pluginSdkClient.sdkClient.searchDataObjectAsync(sdkSearchRequest).whenComplete { response, throwable ->
             if (throwable != null) {
                 actionListener.onFailure(AlertingException.wrap(SdkClientUtils.unwrapAndConvertToException(throwable)))
                 return@whenComplete
@@ -211,7 +213,7 @@ class TransportSearchAlertingCommentAction @Inject constructor(
             .indices(ALL_ALERT_INDEX_PATTERN)
         // .preference(Preference.PRIMARY_FIRST.type()) // expensive, be careful
 
-        val searchResponse: SearchResponse = client.suspendUntil { search(searchRequest, it) }
+        val searchResponse: SearchResponse = pluginClient.suspendUntil { search(searchRequest, it) }
         val alertIDs = searchResponse.hits.map { hit ->
             val xcp = XContentHelper.createParser(
                 NamedXContentRegistry.EMPTY,
@@ -233,8 +235,7 @@ class TransportSearchAlertingCommentAction @Inject constructor(
     ): List<String> {
         val rsc = ResourceSharingClientAccessor.getResourceSharingClient() ?: return emptyList()
         // getAccessibleResourceIds resolves the caller from the authenticated-user header in
-        // ThreadContext, so it must run under the caller's context (restored here) rather than the
-        // stashed plugin context; otherwise it sees no user and returns no accessible monitors.
+        // ThreadContext, so it must run under the caller's context, restored here
         val accessibleMonitorIds: Set<String> = client.threadPool().threadContext.suspendAsCaller(storedThreadContext) { listener ->
             (rsc as org.opensearch.security.spi.resources.client.ResourceSharingClient).getAccessibleResourceIds(
                 ResourceSharingUtils.MONITOR_RESOURCE_TYPE,
@@ -257,7 +258,7 @@ class TransportSearchAlertingCommentAction @Inject constructor(
             .source(searchSourceBuilder)
             .indices(ALL_ALERT_INDEX_PATTERN)
 
-        val searchResponse: SearchResponse = client.suspendUntil { search(searchRequest, it) }
+        val searchResponse: SearchResponse = pluginClient.suspendUntil { search(searchRequest, it) }
         return searchResponse.hits.map { hit ->
             val xcp = XContentHelper.createParser(
                 NamedXContentRegistry.EMPTY,

@@ -41,10 +41,31 @@ suspend fun <T> ThreadContext.suspendStashed(prepare: () -> Unit = {}, dispatch:
 
 /**
  * Dispatches a listener-based call under [caller], the context captured on the request thread, and suspends until it
- * completes. The context is switched only while [dispatch] runs, as in [suspendStashed].
+ * completes. The context is switched only while [dispatch] runs, as in [withCallerContext].
  */
 suspend fun <T> ThreadContext.suspendAsCaller(caller: ThreadContext.StoredContext?, dispatch: (ActionListener<T>) -> Unit): T =
-    suspendStashed({ caller?.restore() }, dispatch)
+    suspendCoroutine { cont ->
+        withCallerContext(caller) {
+            dispatch(
+                object : ActionListener<T> {
+                    override fun onResponse(response: T) = cont.resume(response)
+                    override fun onFailure(e: Exception) = cont.resumeWithException(e)
+                }
+            )
+        }
+    }
+
+/**
+ * Runs [block] with [caller], the context captured on the request thread, and then gives this thread its own context back.
+ *
+ * A plugin client call that [block] sends keeps the caller's persistent headers, which the security plugin reads to record
+ * the creator of a shared resource. [block] must send its request before it returns.
+ */
+fun <T> ThreadContext.withCallerContext(caller: ThreadContext.StoredContext?, block: () -> T): T =
+    newStoredContext(false).use {
+        caller?.restore()
+        block()
+    }
 
 /**
  * Runs a suspending [block] under a stashed context set up by [prepare].

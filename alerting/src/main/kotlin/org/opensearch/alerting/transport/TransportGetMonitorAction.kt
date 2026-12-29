@@ -18,14 +18,16 @@ import org.opensearch.action.support.ActionFilters
 import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.ResourceSharingUtils
-import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.ScheduledJobUtils.Companion.WORKFLOW_DELEGATE_PATH
 import org.opensearch.alerting.util.ScheduledJobUtils.Companion.WORKFLOW_MONITOR_PATH
-import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.suspendAsCaller
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
+import org.opensearch.common.util.concurrent.ThreadContext
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
 import org.opensearch.common.xcontent.XContentHelper
 import org.opensearch.common.xcontent.XContentType
@@ -45,7 +47,6 @@ import org.opensearch.core.xcontent.NamedXContentRegistry
 import org.opensearch.index.IndexNotFoundException
 import org.opensearch.index.query.QueryBuilders
 import org.opensearch.remote.metadata.client.GetDataObjectRequest
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.remote.metadata.common.SdkClientUtils
 import org.opensearch.search.builder.SearchSourceBuilder
 import org.opensearch.tasks.Task
@@ -62,7 +63,8 @@ class TransportGetMonitorAction @Inject constructor(
     val xContentRegistry: NamedXContentRegistry,
     val clusterService: ClusterService,
     settings: Settings,
-    val sdkClient: SdkClient,
+    val pluginClient: AlertingPluginClient,
+    val pluginSdkClient: PluginSdkClient,
 ) : HandledTransportAction<ActionRequest, GetMonitorResponse>(
     AlertingActions.GET_MONITOR_ACTION_NAME,
     transportService,
@@ -102,57 +104,57 @@ class TransportGetMonitorAction @Inject constructor(
             .fetchSourceContext(transformedRequest.srcContext)
             .build()
 
-        client.threadPool().threadContext.stashContext().use {
-            sdkClient.getDataObjectAsync(getRequest).whenComplete { response, throwable ->
-                if (throwable != null) {
-                    val cause = SdkClientUtils.unwrapAndConvertToException(throwable)
-                    if (isIndexNotFoundException(cause)) {
-                        actionListener.onFailure(
-                            AlertingException.wrap(
-                                OpenSearchStatusException("Monitor not found.", RestStatus.NOT_FOUND, cause)
-                            )
+        // The associated workflows go to the caller, so that search keeps the caller's headers
+        val callerContext = client.threadPool().threadContext.newStoredContext(false)
+        pluginSdkClient.sdkClient.getDataObjectAsync(getRequest).whenComplete { response, throwable ->
+            if (throwable != null) {
+                val cause = SdkClientUtils.unwrapAndConvertToException(throwable)
+                if (isIndexNotFoundException(cause)) {
+                    actionListener.onFailure(
+                        AlertingException.wrap(
+                            OpenSearchStatusException("Monitor not found.", RestStatus.NOT_FOUND, cause)
                         )
-                    } else {
-                        actionListener.onFailure(AlertingException.wrap(cause))
-                    }
+                    )
+                } else {
+                    actionListener.onFailure(AlertingException.wrap(cause))
+                }
+                return@whenComplete
+            }
+            try {
+                val getResponse = response.getResponse()
+                if (getResponse == null || !getResponse.isExists) {
+                    actionListener.onFailure(
+                        AlertingException.wrap(OpenSearchStatusException("Monitor not found.", RestStatus.NOT_FOUND))
+                    )
                     return@whenComplete
                 }
-                try {
-                    val getResponse = response.getResponse()
-                    if (getResponse == null || !getResponse.isExists) {
-                        actionListener.onFailure(
-                            AlertingException.wrap(OpenSearchStatusException("Monitor not found.", RestStatus.NOT_FOUND))
-                        )
-                        return@whenComplete
+                var monitor: Monitor? = null
+                if (!getResponse.isSourceEmpty) {
+                    XContentHelper.createParser(
+                        xContentRegistry, LoggingDeprecationHandler.INSTANCE,
+                        getResponse.sourceAsBytesRef, XContentType.JSON
+                    ).use { xcp ->
+                        monitor = ScheduledJob.parse(xcp, getResponse.id, getResponse.version) as Monitor
                     }
-                    var monitor: Monitor? = null
-                    if (!getResponse.isSourceEmpty) {
-                        XContentHelper.createParser(
-                            xContentRegistry, LoggingDeprecationHandler.INSTANCE,
-                            getResponse.sourceAsBytesRef, XContentType.JSON
-                        ).use { xcp ->
-                            monitor = ScheduledJob.parse(xcp, getResponse.id, getResponse.version) as Monitor
-                        }
-                    }
-                    // when resource sharing is enabled, security plugin gates access at the index layer
-                    if (!useRsc &&
-                        !checkUserPermissionsWithResource(user, monitor?.user, actionListener, "monitor", transformedRequest.monitorId)
-                    ) {
-                        return@whenComplete
-                    }
-                    scope.launch(TenantContext(tenantId)) {
-                        val associatedCompositeMonitors = getAssociatedWorkflows(getResponse.id)
-                        actionListener.onResponse(
-                            GetMonitorResponse(
-                                getResponse.id, getResponse.version, getResponse.seqNo, getResponse.primaryTerm,
-                                monitor, associatedCompositeMonitors
-                            )
-                        )
-                    }
-                } catch (e: Exception) {
-                    log.error("Failed to parse monitor from SDK response", e)
-                    actionListener.onFailure(AlertingException.wrap(e))
                 }
+                // when resource sharing is enabled, security plugin gates access at the index layer
+                if (!useRsc &&
+                    !checkUserPermissionsWithResource(user, monitor?.user, actionListener, "monitor", transformedRequest.monitorId)
+                ) {
+                    return@whenComplete
+                }
+                scope.launch(TenantContext(tenantId)) {
+                    val associatedCompositeMonitors = getAssociatedWorkflows(getResponse.id, callerContext)
+                    actionListener.onResponse(
+                        GetMonitorResponse(
+                            getResponse.id, getResponse.version, getResponse.seqNo, getResponse.primaryTerm,
+                            monitor, associatedCompositeMonitors
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                log.error("Failed to parse monitor from SDK response", e)
+                actionListener.onFailure(AlertingException.wrap(e))
             }
         }
     }
@@ -169,7 +171,7 @@ class TransportGetMonitorAction @Inject constructor(
         return false
     }
 
-    private suspend fun getAssociatedWorkflows(id: String): List<AssociatedWorkflow> {
+    private suspend fun getAssociatedWorkflows(id: String, callerContext: ThreadContext.StoredContext): List<AssociatedWorkflow> {
         // Skip local scheduled-job index search when multi-tenancy is enabled.
         if (multiTenancyEnabled) return emptyList()
         try {
@@ -187,7 +189,9 @@ class TransportGetMonitorAction @Inject constructor(
             val searchRequest = SearchRequest()
                 .indices(ScheduledJob.SCHEDULED_JOBS_INDEX)
                 .source(SearchSourceBuilder().query(queryBuilder).fetchField("_id"))
-            val response: SearchResponse = client.suspendUntil { client.search(searchRequest, it) }
+            // With resource sharing on, the security plugin keeps the workflows that the caller cannot see out of the hits
+            val response: SearchResponse =
+                client.threadPool().threadContext.suspendAsCaller(callerContext) { pluginClient.search(searchRequest, it) }
 
             for (hit in response.hits) {
                 XContentType.JSON.xContent().createParser(

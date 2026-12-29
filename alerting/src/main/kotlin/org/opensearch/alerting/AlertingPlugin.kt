@@ -93,9 +93,11 @@ import org.opensearch.alerting.transport.TransportSearchAlertingCommentAction
 import org.opensearch.alerting.transport.TransportSearchEmailAccountAction
 import org.opensearch.alerting.transport.TransportSearchEmailGroupAction
 import org.opensearch.alerting.transport.TransportSearchMonitorAction
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.alerting.util.DocLevelMonitorQueries
 import org.opensearch.alerting.util.MustacheTemplateService
-import org.opensearch.alerting.util.PluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.WriteAliasRepair
 import org.opensearch.alerting.util.destinationmigration.DestinationMigrationCoordinator
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver
@@ -175,7 +177,7 @@ import java.util.function.Supplier
 internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, ReloadablePlugin,
     SearchPlugin, SystemIndexPlugin, IdentityAwarePlugin, RestoreListenerPlugin, PercolatorPluginExt() {
 
-    private var pluginClient: PluginClient? = null
+    private var pluginClient: AlertingPluginClient? = null
     private lateinit var writeAliasRepair: WriteAliasRepair
 
     override fun getContextAllowlists(): Map<ScriptContext<*>, List<Allowlist>> {
@@ -202,6 +204,16 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
         @JvmField val COMMENTS_BASE_URI = "/_plugins/_alerting/comments"
 
         @JvmField val ALERTING_JOB_TYPES = listOf("monitor", "workflow")
+
+        /** The system indices that alerting registers, which its plugin subject may read and write. */
+        val SYSTEM_INDEX_DESCRIPTORS: List<SystemIndexDescriptor> = listOf(
+            SystemIndexDescriptor(ALL_ALERT_INDEX_PATTERN, "Alerting Plugin system index pattern"),
+            SystemIndexDescriptor(ALL_FINDING_INDEX_PATTERN, "Alerting Findings system index pattern"),
+            SystemIndexDescriptor(SCHEDULED_JOBS_INDEX, "Alerting Plugin Configuration index"),
+            SystemIndexDescriptor(ALL_COMMENTS_INDEX_PATTERN, "Alerting Comments system index pattern"),
+            SystemIndexDescriptor("${ScheduledJob.DOC_LEVEL_QUERIES_INDEX}*", "Alerting doc-level query index pattern"),
+            SystemIndexDescriptor(LockService.LOCK_INDEX_NAME, "Alerting job lock index")
+        )
     }
 
     lateinit var runner: MonitorRunnerService
@@ -319,25 +331,24 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
         val settings = environment.settings()
         val lockService = LockService(client, clusterService)
         // Built here so AlertIndices and CommentsIndices can repair write aliases as this plugin. assignSubject gives it its identity.
-        val pluginClientInstance = PluginClient(client)
+        val pluginClientInstance = AlertingPluginClient(client)
         this.pluginClient = pluginClientInstance
         this.writeAliasRepair = WriteAliasRepair(pluginClientInstance, clusterService)
         alertIndices = AlertIndices(settings, client, threadPool, clusterService, writeAliasRepair = writeAliasRepair)
 
-        val sdkClient: SdkClient = SdkClientFactory.createSdkClient(
-            client,
-            xContentRegistry,
-            mapOf(
-                REMOTE_METADATA_TYPE_KEY to REMOTE_METADATA_STORE_TYPE.get(settings),
-                REMOTE_METADATA_ENDPOINT_KEY to REMOTE_METADATA_ENDPOINT.get(settings),
-                REMOTE_METADATA_REGION_KEY to REMOTE_METADATA_REGION.get(settings),
-                REMOTE_METADATA_SERVICE_NAME_KEY to REMOTE_METADATA_SERVICE_NAME.get(settings),
-                TENANT_AWARE_KEY to MULTI_TENANCY_ENABLED.get(settings).toString()
-            ),
-            client.threadPool().executor(ThreadPool.Names.GENERIC)
+        val metadataSettings = mapOf(
+            REMOTE_METADATA_TYPE_KEY to REMOTE_METADATA_STORE_TYPE.get(settings),
+            REMOTE_METADATA_ENDPOINT_KEY to REMOTE_METADATA_ENDPOINT.get(settings),
+            REMOTE_METADATA_REGION_KEY to REMOTE_METADATA_REGION.get(settings),
+            REMOTE_METADATA_SERVICE_NAME_KEY to REMOTE_METADATA_SERVICE_NAME.get(settings),
+            TENANT_AWARE_KEY to MULTI_TENANCY_ENABLED.get(settings).toString()
         )
+        val sdkExecutor = client.threadPool().executor(ThreadPool.Names.GENERIC)
+        val sdkClient: SdkClient = SdkClientFactory.createSdkClient(client, xContentRegistry, metadataSettings, sdkExecutor)
+        val pluginSdkClient = PluginSdkClient.create(sdkClient, pluginClientInstance, xContentRegistry, metadataSettings, sdkExecutor)
+        val dataSourceClient = DataSourceClient(client, pluginClientInstance, sdkClient, pluginSdkClient)
 
-        val alertService = AlertService(client, xContentRegistry, alertIndices, sdkClient)
+        val alertService = AlertService(client, xContentRegistry, alertIndices, sdkClient, dataSourceClient)
         val triggerService = TriggerService(scriptService)
         runner = MonitorRunnerService
             .registerClusterService(clusterService)
@@ -369,7 +380,7 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
             .registerConsumers()
             .registerDestinationSettings()
             .registerRemoteMonitors(monitorTypeToMonitorRunners)
-        scheduledJobIndices = ScheduledJobIndices(client.admin(), clusterService)
+        scheduledJobIndices = ScheduledJobIndices(pluginClientInstance.admin(), clusterService)
         commentsIndices = CommentsIndices(environment.settings(), client, threadPool, clusterService, writeAliasRepair)
         docLevelMonitorQueries = DocLevelMonitorQueries(client, clusterService)
         scheduler = JobScheduler(threadPool, runner)
@@ -383,17 +394,17 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
             clusterService,
             xContentRegistry,
             settings,
-            sdkClient
+            pluginSdkClient.sdkClient
         )
 
         WorkflowMetadataService.initialize(
-            client,
+            pluginClientInstance,
             clusterService,
             xContentRegistry,
             settings
         )
 
-        DeleteMonitorService.initialize(client, lockService, sdkClient)
+        DeleteMonitorService.initialize(client, LockService(pluginClientInstance, clusterService), sdkClient, pluginSdkClient.sdkClient)
 
         val providerType = AlertingSettings.JOB_QUEUE_ACCOUNT_PROVIDER_TYPE.get(settings)
         val monitorJobPoller = MonitorJobPoller(
@@ -437,7 +448,9 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
             triggerService,
             sdkClient,
             monitorJobPoller,
-            pluginClientInstance
+            pluginClientInstance,
+            pluginSdkClient,
+            dataSourceClient
         )
     }
 
@@ -566,16 +579,7 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
         return listOf(TriggerScript.CONTEXT)
     }
 
-    override fun getSystemIndexDescriptors(settings: Settings): Collection<SystemIndexDescriptor> {
-        return listOf(
-            SystemIndexDescriptor(ALL_ALERT_INDEX_PATTERN, "Alerting Plugin system index pattern"),
-            SystemIndexDescriptor(ALL_FINDING_INDEX_PATTERN, "Alerting Findings system index pattern"),
-            SystemIndexDescriptor(SCHEDULED_JOBS_INDEX, "Alerting Plugin Configuration index"),
-            SystemIndexDescriptor(ALL_COMMENTS_INDEX_PATTERN, "Alerting Comments system index pattern"),
-            SystemIndexDescriptor("${ScheduledJob.DOC_LEVEL_QUERIES_INDEX}*", "Alerting doc-level query index pattern"),
-            SystemIndexDescriptor(LockService.LOCK_INDEX_NAME, "Alerting job lock index")
-        )
-    }
+    override fun getSystemIndexDescriptors(settings: Settings): Collection<SystemIndexDescriptor> = SYSTEM_INDEX_DESCRIPTORS
 
     override fun reload(settings: Settings) {
         runner.reloadDestinationSettings(settings)

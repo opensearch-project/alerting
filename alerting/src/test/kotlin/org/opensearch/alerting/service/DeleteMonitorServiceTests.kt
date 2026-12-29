@@ -43,6 +43,7 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
 
     private lateinit var client: Client
     private lateinit var sdkClient: SdkClient
+    private lateinit var pluginSdkClient: SdkClient
     private lateinit var lockService: LockService
     private lateinit var threadPool: ThreadPool
     private lateinit var threadContext: ThreadContext
@@ -51,6 +52,7 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
     fun setup() {
         client = Mockito.mock(Client::class.java)
         sdkClient = Mockito.mock(SdkClient::class.java)
+        pluginSdkClient = Mockito.mock(SdkClient::class.java)
         lockService = Mockito.mock(LockService::class.java)
         threadPool = Mockito.mock(ThreadPool::class.java)
         threadContext = ThreadContext(Settings.EMPTY)
@@ -58,7 +60,7 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         whenever(client.threadPool()).thenReturn(threadPool)
         whenever(threadPool.threadContext).thenReturn(threadContext)
 
-        DeleteMonitorService.initialize(client, lockService, sdkClient)
+        DeleteMonitorService.initialize(client, lockService, sdkClient, pluginSdkClient)
     }
 
     /**
@@ -213,14 +215,14 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         assertNotNull(exception)
     }
 
-    fun `test deleteMonitorDoc uses SDK delete with correct index and id`() {
+    fun `test deleteMonitorDoc deletes with the plugin SdkClient`() {
         val deleteResponse = Mockito.mock(DeleteResponse::class.java)
         whenever(deleteResponse.version).thenReturn(1L)
 
         val sdkDeleteResponse = Mockito.mock(DeleteDataObjectResponse::class.java)
         whenever(sdkDeleteResponse.id()).thenReturn("test-monitor-id")
         whenever(sdkDeleteResponse.deleteResponse()).thenReturn(deleteResponse)
-        whenever(sdkClient.deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java)))
+        whenever(pluginSdkClient.deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java)))
             .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(sdkDeleteResponse))
 
         // Mock lock service for deleteLock
@@ -242,12 +244,13 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         assertEquals("test-monitor-id", result.id)
 
         val captor = ArgumentCaptor.forClass(DeleteDataObjectRequest::class.java)
-        verify(sdkClient).deleteDataObjectAsync(captor.capture())
+        verify(pluginSdkClient).deleteDataObjectAsync(captor.capture())
         assertEquals(".opendistro-alerting-config", captor.value.index())
         assertEquals("test-monitor-id", captor.value.id())
+        verify(sdkClient, never()).deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java))
     }
 
-    fun `test deleteMetadata uses SDK delete with metadata id suffix`() {
+    fun `test deleteMetadata deletes with the plugin SdkClient and the metadata id suffix`() {
         val deleteResponse = Mockito.mock(DeleteResponse::class.java)
         whenever(deleteResponse.version).thenReturn(1L)
 
@@ -255,7 +258,7 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         whenever(sdkDeleteResponse.id()).thenReturn("test-monitor-id-metadata")
         whenever(sdkDeleteResponse.status()).thenReturn(org.opensearch.core.rest.RestStatus.OK)
         whenever(sdkDeleteResponse.deleteResponse()).thenReturn(deleteResponse)
-        whenever(sdkClient.deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java)))
+        whenever(pluginSdkClient.deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java)))
             .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(sdkDeleteResponse))
 
         val monitor = Mockito.mock(org.opensearch.commons.alerting.model.Monitor::class.java)
@@ -268,13 +271,13 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         }
 
         val captor = ArgumentCaptor.forClass(DeleteDataObjectRequest::class.java)
-        verify(sdkClient).deleteDataObjectAsync(captor.capture())
+        verify(pluginSdkClient).deleteDataObjectAsync(captor.capture())
         assertEquals("test-monitor-id-metadata", captor.value.id())
         assertEquals(".opendistro-alerting-config", captor.value.index())
     }
 
     fun `test deleteMetadata does not throw on failure`() {
-        whenever(sdkClient.deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java)))
+        whenever(pluginSdkClient.deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java)))
             .thenReturn(java.util.concurrent.CompletableFuture.failedFuture(RuntimeException("delete failed")))
 
         val monitor = Mockito.mock(org.opensearch.commons.alerting.model.Monitor::class.java)
@@ -288,7 +291,7 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         }
 
         // The delete has to have been attempted, otherwise completing without throwing proves nothing.
-        verify(sdkClient).deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java))
+        verify(pluginSdkClient).deleteDataObjectAsync(any(DeleteDataObjectRequest::class.java))
     }
 
     fun `test initialize sets sdkClient`() {
@@ -296,7 +299,7 @@ class DeleteMonitorServiceTests : OpenSearchTestCase() {
         val newClient = Mockito.mock(Client::class.java)
         val newLockService = Mockito.mock(LockService::class.java)
 
-        DeleteMonitorService.initialize(newClient, newLockService, newSdkClient)
+        DeleteMonitorService.initialize(newClient, newLockService, newSdkClient, Mockito.mock(SdkClient::class.java))
 
         // Verify by calling a method that uses sdkClient
         val searchResponse = Mockito.mock(SearchResponse::class.java)

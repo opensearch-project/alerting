@@ -51,17 +51,21 @@ import org.opensearch.alerting.settings.AlertingSettings.Companion.PPL_MAX_QUERY
 import org.opensearch.alerting.settings.AlertingSettings.Companion.PPL_QUERY_RESULTS_MAX_DATAROWS
 import org.opensearch.alerting.settings.AlertingSettings.Companion.REQUEST_TIMEOUT
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.ArnValidator
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.alerting.util.DocLevelMonitorQueries
 import org.opensearch.alerting.util.IndexUtils
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.addUserBackendRolesFilter
 import org.opensearch.alerting.util.await
 import org.opensearch.alerting.util.getRoleFilterEnabled
 import org.opensearch.alerting.util.isADMonitor
 import org.opensearch.alerting.util.isClusterMetricsMonitor
 import org.opensearch.alerting.util.isUnsupportedMultiTenantMonitorType
-import org.opensearch.alerting.util.putDataObjectStashed
+import org.opensearch.alerting.util.searchAllScheduledJobs
 import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.withCallerContext
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -106,7 +110,7 @@ import org.opensearch.index.reindex.DeleteByQueryAction
 import org.opensearch.index.reindex.DeleteByQueryRequestBuilder
 import org.opensearch.remote.metadata.client.GetDataObjectRequest
 import org.opensearch.remote.metadata.client.PutDataObjectRequest
-import org.opensearch.remote.metadata.client.SdkClient
+import org.opensearch.remote.metadata.client.PutDataObjectResponse
 import org.opensearch.rest.RestRequest
 import org.opensearch.search.builder.SearchSourceBuilder
 import org.opensearch.sql.plugin.transport.TransportPPLQueryResponse
@@ -157,7 +161,9 @@ class TransportIndexMonitorAction @Inject constructor(
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
     val namedWriteableRegistry: NamedWriteableRegistry,
-    val sdkClient: SdkClient,
+    val pluginClient: AlertingPluginClient,
+    val pluginSdkClient: PluginSdkClient,
+    val dataSourceClient: DataSourceClient,
 ) : HandledTransportAction<ActionRequest, IndexMonitorResponse>(
     AlertingActions.INDEX_MONITOR_ACTION_NAME, transportService, actionFilters, ::IndexMonitorRequest
 ),
@@ -356,18 +362,16 @@ class TransportIndexMonitorAction @Inject constructor(
             searchRequest,
             object : ActionListener<SearchResponse> {
                 override fun onResponse(searchResponse: SearchResponse) {
-                    // User has read access to configured indices in the monitor, now create monitor with out user context.
+                    // User has read access to configured indices in the monitor, now create the monitor as the plugin subject.
                     val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
                     val schedulerAccountId = client.threadPool().threadContext
                         .getTransient<String>(ExternalSchedulerService.SCHEDULER_ACCOUNT_ID_KEY)
-                    // Capture the pre-stash context so the write path can restore the auth-user transient;
-                    // the security plugin's ResourceIndexListener requires it to record the resource share.
+                    // The monitor write restores this context, so the security plugin's ResourceIndexListener can
+                    // record the resource share for the caller.
                     val storedContext = client.threadPool().threadContext.newStoredContext(false)
-                    client.threadPool().threadContext.stashContext().use {
-                        IndexMonitorHandler(
-                            client, actionListener, request, user, tenantId, schedulerAccountId, storedContext
-                        ).resolveUserAndStart()
-                    }
+                    IndexMonitorHandler(
+                        client, actionListener, request, user, tenantId, schedulerAccountId, storedContext
+                    ).resolveUserAndStart()
                 }
 
                 //  Due to below issue with security plugin, we get security_exception when invalid index name is mentioned.
@@ -412,32 +416,28 @@ class TransportIndexMonitorAction @Inject constructor(
                 .getTransient<String>(ExternalSchedulerService.SCHEDULER_ACCOUNT_ID_KEY)
 
             // user permissions to indices have already been checked if we made it to the onResponse(),
-            // proceed without the context of the user, otherwise,
-            // we would get permissions errors trying to search the alerting-config
-            // index as the user. pass the user object itself so backend
+            // so the alerting-config work runs as the plugin subject. pass the user object itself so backend
             // roles can be matched and checked downstream
-            // Capture the pre-stash context so the write path can restore the auth-user transient;
-            // the security plugin's ResourceIndexListener requires it to record the resource share.
+            // The monitor write restores this context, so the security plugin's ResourceIndexListener can
+            // record the resource share for the caller.
             val storedContext = client.threadPool().threadContext.newStoredContext(false)
-            client.threadPool().threadContext.stashContext().use {
-                val pplMonitor = indexMonitorRequest.monitor
-                if (user == null) {
-                    indexMonitorRequest.monitor = pplMonitor
-                        .copy(user = User("", listOf(), listOf(), mapOf()))
-                } else {
-                    indexMonitorRequest.monitor = pplMonitor
-                        .copy(user = User(user.name, user.backendRoles, user.roles, user.customAttributes))
-                }
-                IndexMonitorHandler(
-                    client,
-                    actionListener,
-                    indexMonitorRequest,
-                    user,
-                    tenantId,
-                    schedulerAccountId,
-                    storedContext
-                ).resolveUserAndStart()
+            val pplMonitor = indexMonitorRequest.monitor
+            if (user == null) {
+                indexMonitorRequest.monitor = pplMonitor
+                    .copy(user = User("", listOf(), listOf(), mapOf()))
+            } else {
+                indexMonitorRequest.monitor = pplMonitor
+                    .copy(user = User(user.name, user.backendRoles, user.roles, user.customAttributes))
             }
+            IndexMonitorHandler(
+                client,
+                actionListener,
+                indexMonitorRequest,
+                user,
+                tenantId,
+                schedulerAccountId,
+                storedContext
+            ).resolveUserAndStart()
         }
     }
 
@@ -625,14 +625,12 @@ class TransportIndexMonitorAction @Inject constructor(
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
         val schedulerAccountId = client.threadPool().threadContext
             .getTransient<String>(ExternalSchedulerService.SCHEDULER_ACCOUNT_ID_KEY)
-        // Capture the pre-stash context so the write path can restore the auth-user transient;
-        // the security plugin's ResourceIndexListener requires it to record the resource share.
+        // The monitor write restores this context, so the security plugin's ResourceIndexListener can
+        // record the resource share for the caller.
         val storedContext = client.threadPool().threadContext.newStoredContext(false)
-        client.threadPool().threadContext.stashContext().use {
-            IndexMonitorHandler(
-                client, actionListener, request, user, tenantId, schedulerAccountId, storedContext
-            ).resolveUserAndStartForAD()
-        }
+        IndexMonitorHandler(
+            client, actionListener, request, user, tenantId, schedulerAccountId, storedContext
+        ).resolveUserAndStartForAD()
     }
 
     inner class IndexMonitorHandler(
@@ -643,9 +641,8 @@ class TransportIndexMonitorAction @Inject constructor(
         private val tenantId: String?,
         private val schedulerAccountId: String?,
         /**
-         * Captured before the surrounding [ThreadContext.stashContext] call so that the auth-user
-         * transient can be restored on the thread that ultimately writes to [SCHEDULED_JOBS_INDEX].
-         * The security plugin's [ResourceIndexListener] requires the auth user to record a share
+         * The caller's context, restored on the thread that writes the monitor to [SCHEDULED_JOBS_INDEX].
+         * The security plugin's [ResourceIndexListener] reads the auth user from it to record a share
          * entry for the created resource.
          */
         private val storedThreadContext: org.opensearch.common.util.concurrent.ThreadContext.StoredContext,
@@ -679,27 +676,31 @@ class TransportIndexMonitorAction @Inject constructor(
                         addUserBackendRolesFilter(user, searchSourceBuilder)
                     }
                     val searchRequest = SearchRequest().indices(".opendistro-anomaly-detectors").source(searchSourceBuilder)
-                    client.search(
-                        searchRequest,
-                        object : ActionListener<SearchResponse> {
-                            override fun onResponse(response: SearchResponse?) {
-                                val totalHits = response?.hits?.totalHits?.value
-                                if (totalHits != null && totalHits > 0L) {
-                                    start()
-                                } else {
-                                    actionListener.onFailure(
-                                        AlertingException.wrap(
-                                            OpenSearchStatusException("User has no available detectors", RestStatus.NOT_FOUND)
+                    // The plugin subject cannot read the anomaly detection system index, so this search stays stashed
+                    // until anomaly detection offers an action for it
+                    client.threadPool().threadContext.stashContext().use {
+                        client.search(
+                            searchRequest,
+                            object : ActionListener<SearchResponse> {
+                                override fun onResponse(response: SearchResponse?) {
+                                    val totalHits = response?.hits?.totalHits?.value
+                                    if (totalHits != null && totalHits > 0L) {
+                                        start()
+                                    } else {
+                                        actionListener.onFailure(
+                                            AlertingException.wrap(
+                                                OpenSearchStatusException("User has no available detectors", RestStatus.NOT_FOUND)
+                                            )
                                         )
-                                    )
+                                    }
+                                }
+
+                                override fun onFailure(t: Exception) {
+                                    actionListener.onFailure(AlertingException.wrap(t))
                                 }
                             }
-
-                            override fun onFailure(t: Exception) {
-                                actionListener.onFailure(AlertingException.wrap(t))
-                            }
-                        }
-                    )
+                        )
+                    }
                 } catch (ex: IOException) {
                     actionListener.onFailure(AlertingException.wrap(ex))
                 }
@@ -726,7 +727,7 @@ class TransportIndexMonitorAction @Inject constructor(
                                 val request = ClusterHealthRequest()
                                     .indices(SCHEDULED_JOBS_INDEX)
                                     .waitForYellowStatus()
-                                val response: ClusterHealthResponse = client.suspendUntil {
+                                val response: ClusterHealthResponse = pluginClient.suspendUntil {
                                     execute(ClusterHealthAction.INSTANCE, request, it)
                                 }
                                 if (response.isTimedOut) {
@@ -745,7 +746,7 @@ class TransportIndexMonitorAction @Inject constructor(
             } else if (!IndexUtils.scheduledJobIndexUpdated) {
                 IndexUtils.updateIndexMapping(
                     SCHEDULED_JOBS_INDEX,
-                    ScheduledJobIndices.scheduledJobMappings(), clusterService.state(), client.admin().indices(),
+                    ScheduledJobIndices.scheduledJobMappings(), clusterService.state(), pluginClient.admin().indices(),
                     object : ActionListener<AcknowledgedResponse> {
                         override fun onResponse(response: AcknowledgedResponse) {
                             onUpdateMappingsResponse(response)
@@ -793,7 +794,8 @@ class TransportIndexMonitorAction @Inject constructor(
                 val searchSource = SearchSourceBuilder().query(query).timeout(requestTimeout)
                 val searchRequest = SearchRequest(SCHEDULED_JOBS_INDEX).source(searchSource)
 
-                client.search(
+                // The limit counts every monitor, not only those the caller can see
+                client.searchAllScheduledJobs(
                     searchRequest,
                     object : ActionListener<SearchResponse> {
                         override fun onResponse(searchResponse: SearchResponse) {
@@ -955,7 +957,7 @@ class TransportIndexMonitorAction @Inject constructor(
 
             try {
                 // The caller's context reaches only this write, where the security plugin records the creator
-                val putResponse = sdkClient.putDataObjectStashed(putRequest, client.threadPool().threadContext, storedThreadContext)
+                val putResponse = putMonitorAsCaller(putRequest)
                 if (putResponse.isFailed) {
                     actionListener.onFailure(
                         AlertingException.wrap(
@@ -1073,7 +1075,7 @@ class TransportIndexMonitorAction @Inject constructor(
                 .tenantId(tenantId)
                 .build()
             try {
-                val response = sdkClient.getDataObjectAsync(getRequest).await()
+                val response = pluginSdkClient.sdkClient.getDataObjectAsync(getRequest).await()
                 val getResponse = response.getResponse()
                 if (getResponse == null || !getResponse.isExists) {
                     actionListener.onFailure(
@@ -1183,7 +1185,7 @@ class TransportIndexMonitorAction @Inject constructor(
 
             try {
                 // The caller's context reaches only this write, where the security plugin records the creator
-                val putResponse = sdkClient.putDataObjectStashed(putRequest, client.threadPool().threadContext, storedThreadContext)
+                val putResponse = putMonitorAsCaller(putRequest)
                 if (putResponse.isFailed) {
                     actionListener.onFailure(
                         AlertingException.wrap(
@@ -1222,8 +1224,8 @@ class TransportIndexMonitorAction @Inject constructor(
                     if (!created && isDocLevelMonitor) {
                         updatedMetadata = MonitorMetadataService.recreateRunContext(metadata, currentMonitor)
                         if (docLevelMonitorQueries.docLevelQueryIndexExists(currentMonitor.dataSources)) {
-                            client.suspendUntil<Client, BulkByScrollResponse> {
-                                DeleteByQueryRequestBuilder(client, DeleteByQueryAction.INSTANCE)
+                            dataSourceClient.execute<BulkByScrollResponse>(currentMonitor.dataSources.queryIndex) {
+                                DeleteByQueryRequestBuilder(this, DeleteByQueryAction.INSTANCE)
                                     .source(currentMonitor.dataSources.queryIndex)
                                     .filter(QueryBuilders.matchQuery("monitor_id", currentMonitor.id))
                                     .execute(it)
@@ -1258,6 +1260,12 @@ class TransportIndexMonitorAction @Inject constructor(
                 actionListener.onFailure(AlertingException.wrap(t))
             }
         }
+
+        /** Writes the monitor as the plugin subject, with the caller's persistent headers in place for the share record. */
+        private suspend fun putMonitorAsCaller(putRequest: PutDataObjectRequest): PutDataObjectResponse =
+            client.threadPool().threadContext.withCallerContext(storedThreadContext) {
+                pluginSdkClient.sdkClient.putDataObjectAsync(putRequest)
+            }.await()
 
         private fun checkShardsFailure(response: IndexResponse): String? {
             val failureReasons = StringBuilder()
@@ -1324,7 +1332,7 @@ class TransportIndexMonitorAction @Inject constructor(
                 .overwriteIfExists(true)
                 .dataObject(monitorObj)
                 .build()
-            sdkClient.putDataObjectStashed(putRequest, client.threadPool().threadContext)
+            pluginSdkClient.sdkClient.putDataObjectAsync(putRequest).await()
         }
 
         private fun resolveRouting(accountIdOverride: String?): SchedulerRoutingResolver.Routing = SchedulerRoutingResolver.resolve(

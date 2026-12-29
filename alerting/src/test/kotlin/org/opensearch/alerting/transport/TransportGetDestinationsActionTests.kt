@@ -14,6 +14,8 @@ import org.opensearch.action.support.ActionFilters
 import org.opensearch.alerting.AlertingPlugin.Companion.TENANT_ID_HEADER
 import org.opensearch.alerting.action.GetDestinationsResponse
 import org.opensearch.alerting.alertingPluginSettings
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -74,8 +76,8 @@ class TransportGetDestinationsActionTests : OpenSearchTestCase() {
             Mockito.mock(ActionFilters::class.java),
             Settings.EMPTY,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient,
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            PluginSdkClient(sdkClient),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
 
         @Suppress("UNCHECKED_CAST")
@@ -102,8 +104,8 @@ class TransportGetDestinationsActionTests : OpenSearchTestCase() {
             Mockito.mock(ActionFilters::class.java),
             Settings.EMPTY,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient,
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            PluginSdkClient(sdkClient),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
 
         @Suppress("UNCHECKED_CAST")
@@ -127,8 +129,8 @@ class TransportGetDestinationsActionTests : OpenSearchTestCase() {
             Mockito.mock(ActionFilters::class.java),
             Settings.EMPTY,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient,
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            PluginSdkClient(sdkClient),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
 
         @Suppress("UNCHECKED_CAST")
@@ -154,8 +156,8 @@ class TransportGetDestinationsActionTests : OpenSearchTestCase() {
             Mockito.mock(ActionFilters::class.java),
             Settings.EMPTY,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient,
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            PluginSdkClient(sdkClient),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
 
         @Suppress("UNCHECKED_CAST")
@@ -179,8 +181,8 @@ class TransportGetDestinationsActionTests : OpenSearchTestCase() {
             Mockito.mock(ActionFilters::class.java),
             Settings.EMPTY,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient,
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            PluginSdkClient(sdkClient),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
 
         @Suppress("UNCHECKED_CAST")
@@ -208,8 +210,8 @@ class TransportGetDestinationsActionTests : OpenSearchTestCase() {
                 Mockito.mock(ActionFilters::class.java),
                 Settings.EMPTY,
                 Mockito.mock(NamedXContentRegistry::class.java),
-                sdkClient,
-                Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+                PluginSdkClient(sdkClient),
+                Mockito.mock(AlertingPluginClient::class.java)
             )
 
             // User with backend roles that would normally trigger filterBy

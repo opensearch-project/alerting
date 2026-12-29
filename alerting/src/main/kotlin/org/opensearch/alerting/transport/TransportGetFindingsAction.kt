@@ -23,7 +23,7 @@ import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.alerts.AlertIndices.Companion.ALL_FINDING_INDEX_PATTERN
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
-import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -68,7 +68,8 @@ class TransportGetFindingsSearchAction @Inject constructor(
     actionFilters: ActionFilters,
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
-    val namedWriteableRegistry: NamedWriteableRegistry
+    val namedWriteableRegistry: NamedWriteableRegistry,
+    val dataSourceClient: DataSourceClient
 ) : HandledTransportAction<ActionRequest, GetFindingsResponse> (
     AlertingActions.GET_FINDINGS_ACTION_NAME, transportService, actionFilters, ::GetFindingsRequest
 ),
@@ -152,17 +153,15 @@ class TransportGetFindingsSearchAction @Inject constructor(
         }
         searchSourceBuilder.query(queryBuilder).trackTotalHits(true)
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        client.threadPool().threadContext.stashContext().use {
-            scope.launch(TenantContext(tenantId)) {
-                try {
-                    val indexName = resolveFindingsIndexName(getFindingsRequest)
-                    val getFindingsResponse = search(searchSourceBuilder, indexName)
-                    actionListener.onResponse(getFindingsResponse)
-                } catch (t: AlertingException) {
-                    actionListener.onFailure(t)
-                } catch (t: Exception) {
-                    actionListener.onFailure(AlertingException.wrap(t))
-                }
+        scope.launch(TenantContext(tenantId)) {
+            try {
+                val indexName = resolveFindingsIndexName(getFindingsRequest)
+                val getFindingsResponse = search(searchSourceBuilder, indexName)
+                actionListener.onResponse(getFindingsResponse)
+            } catch (t: AlertingException) {
+                actionListener.onFailure(t)
+            } catch (t: Exception) {
+                actionListener.onFailure(AlertingException.wrap(t))
             }
         }
     }
@@ -197,7 +196,7 @@ class TransportGetFindingsSearchAction @Inject constructor(
         val searchRequest = SearchRequest()
             .source(searchSourceBuilder)
             .indices(indexName)
-        val searchResponse: SearchResponse = client.suspendUntil { client.search(searchRequest, it) }
+        val searchResponse: SearchResponse = dataSourceClient.execute(indexName) { search(searchRequest, it) }
         val totalFindingCount = searchResponse.hits.totalHits?.value?.toInt()
         val mgetRequest = MultiGetRequest()
         val findingsWithDocs = mutableListOf<FindingWithDocs>()

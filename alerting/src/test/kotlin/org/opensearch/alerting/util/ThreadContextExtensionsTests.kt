@@ -69,7 +69,7 @@ class ThreadContextExtensionsTests : OpenSearchTestCase() {
         assertSame(failure, thrown)
     }
 
-    fun `test suspendAsCaller without a caller dispatches stashed and keeps this thread's context`() {
+    fun `test suspendAsCaller without a caller dispatches in this thread's context and keeps it`() {
         val threadContext = ThreadContext(Settings.EMPTY)
         threadContext.putTransient(TRANSIENT, "own")
         val seenByDispatch = AtomicReference<Any?>("unset")
@@ -82,7 +82,51 @@ class ThreadContextExtensionsTests : OpenSearchTestCase() {
         }
 
         assertEquals("done", result)
-        assertNull("transient headers must be stashed for the dispatch", seenByDispatch.get())
+        assertEquals("own", seenByDispatch.get())
+        assertEquals("own", threadContext.getTransient<Any>(TRANSIENT))
+    }
+
+    fun `test withCallerContext runs the block as the caller and gives the thread its own context back`() {
+        val threadContext = ThreadContext(Settings.EMPTY)
+        val caller = threadContext.stashContext().use {
+            threadContext.putPersistent(CALLER, "alice")
+            threadContext.putTransient(TRANSIENT, "caller")
+            threadContext.newStoredContext(false)
+        }
+        threadContext.putTransient(TRANSIENT, "own")
+
+        val seen = threadContext.withCallerContext(caller) {
+            threadContext.getPersistent(CALLER) to threadContext.getTransient<Any>(TRANSIENT)
+        }
+
+        assertEquals("alice" to "caller", seen)
+        assertNull("the thread kept the caller's context", threadContext.getPersistent(CALLER))
+        assertEquals("own", threadContext.getTransient<Any>(TRANSIENT))
+    }
+
+    fun `test withCallerContext gives the thread its own context back when the block fails`() {
+        val threadContext = ThreadContext(Settings.EMPTY)
+        val caller = threadContext.stashContext().use {
+            threadContext.putPersistent(CALLER, "alice")
+            threadContext.newStoredContext(false)
+        }
+        val failure = IllegalStateException("dispatch failed")
+
+        val thrown = expectThrows(IllegalStateException::class.java) {
+            threadContext.withCallerContext<Unit>(caller) { throw failure }
+        }
+
+        assertSame(failure, thrown)
+        assertNull("the thread kept the caller's context", threadContext.getPersistent(CALLER))
+    }
+
+    fun `test withCallerContext without a caller runs the block in this thread's context`() {
+        val threadContext = ThreadContext(Settings.EMPTY)
+        threadContext.putTransient(TRANSIENT, "own")
+
+        val seen = threadContext.withCallerContext(null) { threadContext.getTransient<Any>(TRANSIENT) }
+
+        assertEquals("own", seen)
         assertEquals("own", threadContext.getTransient<Any>(TRANSIENT))
     }
 

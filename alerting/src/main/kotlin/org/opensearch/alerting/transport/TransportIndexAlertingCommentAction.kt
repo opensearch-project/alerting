@@ -24,9 +24,11 @@ import org.opensearch.alerting.settings.AlertingSettings.Companion.ALERTING_COMM
 import org.opensearch.alerting.settings.AlertingSettings.Companion.COMMENTS_MAX_CONTENT_SIZE
 import org.opensearch.alerting.settings.AlertingSettings.Companion.INDEX_TIMEOUT
 import org.opensearch.alerting.settings.AlertingSettings.Companion.MAX_COMMENTS_PER_ALERT
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.CommentsUtils
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.await
-import org.opensearch.alerting.util.putDataObjectStashed
+import org.opensearch.alerting.util.withCallerContext
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -53,7 +55,6 @@ import org.opensearch.core.xcontent.XContentParser
 import org.opensearch.core.xcontent.XContentParserUtils
 import org.opensearch.index.query.QueryBuilders
 import org.opensearch.remote.metadata.client.PutDataObjectRequest
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.remote.metadata.client.SearchDataObjectRequest
 import org.opensearch.rest.RestRequest
 import org.opensearch.search.builder.SearchSourceBuilder
@@ -79,7 +80,8 @@ constructor(
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
     val namedWriteableRegistry: NamedWriteableRegistry,
-    val sdkClient: SdkClient,
+    val pluginClient: AlertingPluginClient,
+    val pluginSdkClient: PluginSdkClient,
 ) : HandledTransportAction<ActionRequest, IndexCommentResponse>(
     AlertingActions.INDEX_COMMENT_ACTION_NAME,
     transportService,
@@ -150,19 +152,16 @@ constructor(
         val user = readUserFromThreadContext(client)
 
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        // Capture the caller's context before stashing. Under resource sharing the subordinate-
-        // resource access check ([ResourceSharingClient.verifyAccess]) resolves the caller from the
-        // authenticated-user header in ThreadContext; run under the stashed (empty) context it would
-        // see no user and deny every comment.
+        // Under resource sharing the subordinate-resource access check ([ResourceSharingClient.verifyAccess]) resolves
+        // the caller from the authenticated-user header in ThreadContext, which the coroutine worker does not hold.
+        // The alert fetch and the comment write run as the plugin subject, because comments live in system indices.
         val storedContext = client.threadPool().threadContext.newStoredContext(false)
-        // Stash the caller's transient auth so the alert-fetch and comment-write flow runs under
-        // the plugin subject — comments target system indices where callers rarely have direct
-        // permissions. When resource-sharing is enabled the shard-level ResourceIndexListener
-        // still sees the caller via the persistent auth header (persistents survive stashContext),
-        // so it can record the comment share entry with createdBy=<caller>.
-        client.threadPool().threadContext.stashContext().use {
-            scope.launch(TenantContext(tenantId)) {
+        scope.launch(TenantContext(tenantId)) {
+            // A failure of a call as the plugin subject must reach the caller, not end the coroutine
+            try {
                 IndexCommentHandler(client, actionListener, transformedRequest, user, storedContext).start()
+            } catch (e: Exception) {
+                actionListener.onFailure(AlertingException.wrap(e))
             }
         }
     }
@@ -176,12 +175,9 @@ constructor(
     ) {
         suspend fun start() {
             // Comments-history index management (exists/create/put-mapping) is a system-index
-            // operation and must run on the plugin subject, not the caller: under resource sharing a
-            // non-admin caller has no direct privileges on the comments-history index, so running the
-            // exists() check as the caller throws and the request never completes.
-            client.threadPool().threadContext.stashContext().use {
-                commentsIndices.createOrUpdateInitialCommentsHistoryIndex()
-            }
+            // operation and must run on the plugin subject, not the caller: a non-admin caller has
+            // no direct privileges on the comments-history index.
+            commentsIndices.createOrUpdateInitialCommentsHistoryIndex(pluginClient)
             if (request.method == RestRequest.Method.PUT) {
                 updateComment()
             } else {
@@ -192,7 +188,7 @@ constructor(
         private suspend fun indexComment() {
             val alert = getAlert() ?: return
 
-            val numCommentsOnThisAlert = CommentsUtils.getCommentIDsByAlertIDs(client, listOf(alert.id)).size
+            val numCommentsOnThisAlert = CommentsUtils.getCommentIDsByAlertIDs(pluginClient, listOf(alert.id)).size
             if (numCommentsOnThisAlert >= maxCommentsPerAlert) {
                 actionListener.onFailure(
                     AlertingException.wrap(
@@ -251,7 +247,7 @@ constructor(
             log.debug("Creating new comment")
 
             try {
-                val putResponse = sdkClient.putDataObjectStashed(putRequest, client.threadPool().threadContext)
+                val putResponse = pluginSdkClient.sdkClient.putDataObjectAsync(putRequest).await()
                 val seqNo = putResponse.indexResponse()?.seqNo ?: 0L
                 val primaryTerm = putResponse.indexResponse()?.primaryTerm ?: 0L
                 actionListener.onResponse(
@@ -301,7 +297,7 @@ constructor(
             log.debug("Updating comment, ${currentComment.id}")
 
             try {
-                val putResponse = sdkClient.putDataObjectStashed(putRequest, client.threadPool().threadContext)
+                val putResponse = pluginSdkClient.sdkClient.putDataObjectAsync(putRequest).await()
                 actionListener.onResponse(
                     IndexCommentResponse(
                         putResponse.id(),
@@ -318,8 +314,8 @@ constructor(
 
         /**
          * Under resource sharing, verify the caller has [action] on the parent [monitorId] via the
-         * [ResourceSharingClient]. The comment flow runs on the stashed plugin subject, so restore
-         * the caller's context around the call — verifyAccess resolves the user from the
+         * [ResourceSharingClient]. The comment flow runs on a coroutine worker, so restore the
+         * caller's context around the call: verifyAccess resolves the user from the
          * authenticated-user header in ThreadContext. Returns false (deny) if the client is
          * unavailable or the lookup fails.
          */
@@ -327,8 +323,7 @@ constructor(
             val rsc = ResourceSharingClientAccessor.getResourceSharingClient()
                 as? org.opensearch.security.spi.resources.client.ResourceSharingClient ?: return false
             return suspendCoroutine { cont ->
-                client.threadPool().threadContext.stashContext().use {
-                    storedContext?.restore()
+                client.threadPool().threadContext.withCallerContext(storedContext) {
                     rsc.verifyAccess(
                         monitorId,
                         ResourceSharingUtils.MONITOR_RESOURCE_TYPE,
@@ -360,7 +355,7 @@ constructor(
                 .tenantId(tenantId)
                 .searchSourceBuilder(searchSourceBuilder)
                 .build()
-            val sdkResponse = sdkClient.searchDataObjectAsync(sdkSearchRequest).await()
+            val sdkResponse = pluginSdkClient.sdkClient.searchDataObjectAsync(sdkSearchRequest).await()
             val searchResponse = sdkResponse.searchResponse()
             if (searchResponse == null) {
                 log.error("Failed to search for alert ${request.entityId}")
@@ -416,7 +411,7 @@ constructor(
                 .tenantId(tenantId)
                 .searchSourceBuilder(searchSourceBuilder)
                 .build()
-            val sdkResponse = sdkClient.searchDataObjectAsync(sdkSearchRequest).await()
+            val sdkResponse = pluginSdkClient.sdkClient.searchDataObjectAsync(sdkSearchRequest).await()
             val searchResponse = sdkResponse.searchResponse()
             if (searchResponse == null) {
                 log.error("Failed to search for comment ${request.commentId}")

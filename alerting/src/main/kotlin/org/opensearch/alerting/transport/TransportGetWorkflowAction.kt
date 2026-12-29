@@ -13,7 +13,7 @@ import org.opensearch.action.support.ActionFilters
 import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.alerting.ResourceSharingUtils
 import org.opensearch.alerting.settings.AlertingSettings
-import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -40,7 +40,8 @@ class TransportGetWorkflowAction @Inject constructor(
     actionFilters: ActionFilters,
     val xContentRegistry: NamedXContentRegistry,
     val clusterService: ClusterService,
-    settings: Settings
+    settings: Settings,
+    val pluginClient: AlertingPluginClient
 ) : HandledTransportAction<GetWorkflowRequest, GetWorkflowResponse>(
     AlertingActions.GET_WORKFLOW_ACTION_NAME, transportService, actionFilters, ::GetWorkflowRequest
 ),
@@ -79,89 +80,87 @@ class TransportGetWorkflowAction @Inject constructor(
             return
         }
 
-        client.threadPool().threadContext.stashContext().use {
-            client.get(
-                getRequest,
-                object : ActionListener<GetResponse> {
-                    override fun onResponse(response: GetResponse) {
-                        if (!response.isExists) {
-                            log.error("Workflow with ${getWorkflowRequest.workflowId} not found")
-                            actionListener.onFailure(
-                                AlertingException.wrap(
-                                    OpenSearchStatusException(
-                                        "Workflow not found.",
-                                        RestStatus.NOT_FOUND
-                                    )
-                                )
-                            )
-                            return
-                        }
-
-                        var workflow: Workflow? = null
-                        if (!response.isSourceEmpty) {
-                            XContentHelper.createParser(
-                                xContentRegistry, LoggingDeprecationHandler.INSTANCE,
-                                response.sourceAsBytesRef, XContentType.JSON
-                            ).use { xcp ->
-                                val compositeMonitor = ScheduledJob.parse(xcp, response.id, response.version)
-                                if (compositeMonitor is Workflow) {
-                                    workflow = compositeMonitor
-                                } else {
-                                    log.error("Wrong monitor type returned")
-                                    actionListener.onFailure(
-                                        AlertingException.wrap(
-                                            OpenSearchStatusException(
-                                                "Workflow not found.",
-                                                RestStatus.NOT_FOUND
-                                            )
-                                        )
-                                    )
-                                    return
-                                }
-
-                                // when resource sharing is enabled, security plugin gates access at the index layer
-                                if (!useRsc &&
-                                    !checkUserPermissionsWithResource(
-                                            user,
-                                            workflow?.user,
-                                            actionListener,
-                                            "workflow",
-                                            getWorkflowRequest.workflowId
-                                        )
-                                ) {
-                                    return
-                                }
-                            }
-                        }
-
-                        actionListener.onResponse(
-                            GetWorkflowResponse(
-                                response.id,
-                                response.version,
-                                response.seqNo,
-                                response.primaryTerm,
-                                RestStatus.OK,
-                                workflow
-                            )
-                        )
-                    }
-
-                    override fun onFailure(t: Exception) {
-                        log.error("Getting the workflow failed", t)
-
-                        if (t is IndexNotFoundException) {
-                            actionListener.onFailure(
+        pluginClient.get(
+            getRequest,
+            object : ActionListener<GetResponse> {
+                override fun onResponse(response: GetResponse) {
+                    if (!response.isExists) {
+                        log.error("Workflow with ${getWorkflowRequest.workflowId} not found")
+                        actionListener.onFailure(
+                            AlertingException.wrap(
                                 OpenSearchStatusException(
-                                    "Workflow not found",
+                                    "Workflow not found.",
                                     RestStatus.NOT_FOUND
                                 )
                             )
-                        } else {
-                            actionListener.onFailure(AlertingException.wrap(t))
+                        )
+                        return
+                    }
+
+                    var workflow: Workflow? = null
+                    if (!response.isSourceEmpty) {
+                        XContentHelper.createParser(
+                            xContentRegistry, LoggingDeprecationHandler.INSTANCE,
+                            response.sourceAsBytesRef, XContentType.JSON
+                        ).use { xcp ->
+                            val compositeMonitor = ScheduledJob.parse(xcp, response.id, response.version)
+                            if (compositeMonitor is Workflow) {
+                                workflow = compositeMonitor
+                            } else {
+                                log.error("Wrong monitor type returned")
+                                actionListener.onFailure(
+                                    AlertingException.wrap(
+                                        OpenSearchStatusException(
+                                            "Workflow not found.",
+                                            RestStatus.NOT_FOUND
+                                        )
+                                    )
+                                )
+                                return
+                            }
+
+                            // when resource sharing is enabled, security plugin gates access at the index layer
+                            if (!useRsc &&
+                                !checkUserPermissionsWithResource(
+                                        user,
+                                        workflow?.user,
+                                        actionListener,
+                                        "workflow",
+                                        getWorkflowRequest.workflowId
+                                    )
+                            ) {
+                                return
+                            }
                         }
                     }
+
+                    actionListener.onResponse(
+                        GetWorkflowResponse(
+                            response.id,
+                            response.version,
+                            response.seqNo,
+                            response.primaryTerm,
+                            RestStatus.OK,
+                            workflow
+                        )
+                    )
                 }
-            )
-        }
+
+                override fun onFailure(t: Exception) {
+                    log.error("Getting the workflow failed", t)
+
+                    if (t is IndexNotFoundException) {
+                        actionListener.onFailure(
+                            OpenSearchStatusException(
+                                "Workflow not found",
+                                RestStatus.NOT_FOUND
+                            )
+                        )
+                    } else {
+                        actionListener.onFailure(AlertingException.wrap(t))
+                    }
+                }
+            }
+        )
     }
 }

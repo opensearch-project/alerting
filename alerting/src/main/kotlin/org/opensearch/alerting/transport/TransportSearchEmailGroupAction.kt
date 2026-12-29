@@ -14,7 +14,7 @@ import org.opensearch.alerting.action.SearchEmailGroupAction
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
 import org.opensearch.alerting.util.DestinationType
-import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.searchAllScheduledJobs
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -69,19 +69,18 @@ class TransportSearchEmailGroupAction @Inject constructor(
             return
         }
 
-        client.threadPool().threadContext.stashContext().use {
-            client.search(
-                searchRequest,
-                object : ActionListener<SearchResponse> {
-                    override fun onResponse(response: SearchResponse) {
-                        actionListener.onResponse(response)
-                    }
-
-                    override fun onFailure(e: Exception) {
-                        actionListener.onFailure(e)
-                    }
+        // Email accounts and email groups have no sharing information, so the search stays stashed
+        client.searchAllScheduledJobs(
+            searchRequest,
+            object : ActionListener<SearchResponse> {
+                override fun onResponse(response: SearchResponse) {
+                    actionListener.onResponse(response)
                 }
-            )
-        }
+
+                override fun onFailure(e: Exception) {
+                    actionListener.onFailure(e)
+                }
+            }
+        )
     }
 }

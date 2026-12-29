@@ -17,8 +17,8 @@ import org.opensearch.alerting.action.GetDestinationsResponse
 import org.opensearch.alerting.model.destination.Destination
 import org.opensearch.alerting.opensearchapi.addFilter
 import org.opensearch.alerting.settings.AlertingSettings
-import org.opensearch.alerting.util.PluginClient
-import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -35,7 +35,6 @@ import org.opensearch.core.xcontent.XContentParser
 import org.opensearch.core.xcontent.XContentParserUtils
 import org.opensearch.index.query.Operator
 import org.opensearch.index.query.QueryBuilders
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.remote.metadata.client.SearchDataObjectRequest
 import org.opensearch.remote.metadata.common.SdkClientUtils
 import org.opensearch.search.builder.SearchSourceBuilder
@@ -55,8 +54,8 @@ class TransportGetDestinationsAction @Inject constructor(
     actionFilters: ActionFilters,
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
-    val sdkClient: SdkClient,
-    private val pluginClient: PluginClient
+    val pluginSdkClient: PluginSdkClient,
+    private val pluginClient: AlertingPluginClient
 ) : HandledTransportAction<GetDestinationsRequest, GetDestinationsResponse> (
     GetDestinationsAction.NAME, transportService, actionFilters, ::GetDestinationsRequest
 ),
@@ -127,9 +126,7 @@ class TransportGetDestinationsAction @Inject constructor(
         searchSourceBuilder.query(queryBuilder)
 
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        client.threadPool().threadContext.stashContext().use {
-            resolve(searchSourceBuilder, actionListener, user, tenantId)
-        }
+        resolve(searchSourceBuilder, actionListener, user, tenantId)
     }
 
     fun resolve(
@@ -191,8 +188,8 @@ class TransportGetDestinationsAction @Inject constructor(
     }
 
     /**
-     * Direct search that does not route through the resource-sharing PluginClient/DLS path. Used for
-     * super-admin (who sees everything) and for the non-resource-sharing paths.
+     * Searches the config index with the plugin SdkClient. Used for super-admin (who sees everything) and for the
+     * paths without resource sharing.
      */
     fun searchDirect(
         searchSourceBuilder: SearchSourceBuilder,
@@ -205,7 +202,7 @@ class TransportGetDestinationsAction @Inject constructor(
             .searchSourceBuilder(searchSourceBuilder)
             .build()
 
-        sdkClient.searchDataObjectAsync(sdkSearchRequest).whenComplete { response, throwable ->
+        pluginSdkClient.sdkClient.searchDataObjectAsync(sdkSearchRequest).whenComplete { response, throwable ->
             if (throwable != null) {
                 actionListener.onFailure(AlertingException.wrap(SdkClientUtils.unwrapAndConvertToException(throwable)))
                 return@whenComplete

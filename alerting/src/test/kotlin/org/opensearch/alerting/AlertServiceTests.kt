@@ -10,6 +10,7 @@ import org.junit.Before
 import org.mockito.Mockito
 import org.opensearch.Version
 import org.opensearch.alerting.alerts.AlertIndices
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.alerting.util.getBucketKeysHash
 import org.opensearch.cluster.node.DiscoveryNode
 import org.opensearch.cluster.service.ClusterService
@@ -57,7 +58,13 @@ class AlertServiceTests : OpenSearchTestCase() {
         clusterService = Mockito.spy(testClusterService)
 
         alertIndices = AlertIndices(settings, client, threadPool, clusterService)
-        alertService = AlertService(client, xContentRegistry, alertIndices, Mockito.mock(SdkClient::class.java))
+        alertService = AlertService(
+            client,
+            xContentRegistry,
+            alertIndices,
+            Mockito.mock(SdkClient::class.java),
+            Mockito.mock(DataSourceClient::class.java)
+        )
     }
 
     fun `test getting categorized alerts for bucket-level monitor with no current alerts`() {

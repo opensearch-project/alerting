@@ -18,7 +18,9 @@ import org.opensearch.alerting.ResourceSharingUtils
 import org.opensearch.alerting.alerts.AlertIndices
 import org.opensearch.alerting.opensearchapi.addFilter
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.withCallerContext
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -69,7 +71,8 @@ class TransportGetAlertsAction @Inject constructor(
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
     val namedWriteableRegistry: NamedWriteableRegistry,
-    val sdkClient: SdkClient
+    val sdkClient: SdkClient,
+    val pluginSdkClient: PluginSdkClient
 ) : HandledTransportAction<ActionRequest, GetAlertsResponse>(
     AlertingActions.GET_ALERTS_ACTION_NAME,
     transportService,
@@ -156,22 +159,19 @@ class TransportGetAlertsAction @Inject constructor(
             .from(tableProp.startIndex)
 
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        // Capture the caller's context before stashing. Under resource sharing, the accessible-monitor
-        // lookup resolves the caller from the authenticated-user header in ThreadContext; run under the
-        // stashed (empty) context it would see no user and return no monitors, yielding zero alerts.
+        // Under resource sharing, the accessible-monitor lookup resolves the caller from the authenticated-user header in
+        // ThreadContext, which the coroutine worker does not hold
         val storedContext = client.threadPool().threadContext.newStoredContext(false)
-        client.threadPool().threadContext.stashContext().use {
-            scope.launch(TenantContext(tenantId)) {
-                try {
-                    val alertIndex = resolveAlertsIndexName(getAlertsRequest)
-                    getAlerts(alertIndex, searchSourceBuilder, actionListener, user, tenantId, storedContext)
-                } catch (t: Exception) {
-                    log.error("Failed to get alerts", t)
-                    if (t is AlertingException) {
-                        actionListener.onFailure(t)
-                    } else {
-                        actionListener.onFailure(AlertingException.wrap(t))
-                    }
+        scope.launch(TenantContext(tenantId)) {
+            try {
+                val alertIndex = resolveAlertsIndexName(getAlertsRequest)
+                getAlerts(alertIndex, searchSourceBuilder, actionListener, user, tenantId, storedContext)
+            } catch (t: Exception) {
+                log.error("Failed to get alerts", t)
+                if (t is AlertingException) {
+                    actionListener.onFailure(t)
+                } else {
+                    actionListener.onFailure(AlertingException.wrap(t))
                 }
             }
         }
@@ -221,7 +221,7 @@ class TransportGetAlertsAction @Inject constructor(
             .tenantId(tenantId)
             .build()
         try {
-            val response = sdkClient.getDataObject(getRequest)
+            val response = pluginSdkClient.sdkClient.getDataObject(getRequest)
             val getResponse = response.getResponse()
             if (getResponse == null || !getResponse.isExists) {
                 return null
@@ -254,10 +254,8 @@ class TransportGetAlertsAction @Inject constructor(
             val rsc = ResourceSharingClientAccessor.getResourceSharingClient()
                 as org.opensearch.security.spi.resources.client.ResourceSharingClient
             // getAccessibleResourceIds resolves the caller from the authenticated-user header in
-            // ThreadContext, so it must run under the caller's context (restored here) rather than
-            // the stashed plugin context; otherwise it sees no user and returns no accessible monitors.
-            client.threadPool().threadContext.stashContext().use {
-                storedThreadContext?.restore()
+            // ThreadContext, so it must run under the caller's context, restored here
+            client.threadPool().threadContext.withCallerContext(storedThreadContext) {
                 rsc.getAccessibleResourceIds(
                     ResourceSharingUtils.MONITOR_RESOURCE_TYPE,
                     object : ActionListener<Set<String>> {

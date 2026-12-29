@@ -18,8 +18,8 @@ import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.ResourceSharingUtils
 import org.opensearch.alerting.opensearchapi.addFilter
 import org.opensearch.alerting.settings.AlertingSettings
-import org.opensearch.alerting.util.PluginClient
-import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -38,7 +38,6 @@ import org.opensearch.index.query.BoolQueryBuilder
 import org.opensearch.index.query.ExistsQueryBuilder
 import org.opensearch.index.query.MatchQueryBuilder
 import org.opensearch.index.query.QueryBuilders
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.remote.metadata.client.SearchDataObjectRequest
 import org.opensearch.remote.metadata.common.SdkClientUtils
 import org.opensearch.search.SearchHits
@@ -59,8 +58,8 @@ class TransportSearchMonitorAction @Inject constructor(
     clusterService: ClusterService,
     actionFilters: ActionFilters,
     val namedWriteableRegistry: NamedWriteableRegistry,
-    val sdkClient: SdkClient,
-    private val pluginClient: PluginClient
+    val pluginSdkClient: PluginSdkClient,
+    private val pluginClient: AlertingPluginClient
 ) : HandledTransportAction<ActionRequest, SearchResponse>(
     AlertingActions.SEARCH_MONITORS_ACTION_NAME, transportService, actionFilters, ::SearchMonitorRequest
 ),
@@ -101,9 +100,7 @@ class TransportSearchMonitorAction @Inject constructor(
         addOwnerFieldIfNotExists(transformedRequest.searchRequest)
         val user = readUserFromThreadContext(client)
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        client.threadPool().threadContext.stashContext().use {
-            resolve(transformedRequest, actionListener, user, tenantId)
-        }
+        resolve(transformedRequest, actionListener, user, tenantId)
     }
 
     fun resolve(
@@ -191,7 +188,7 @@ class TransportSearchMonitorAction @Inject constructor(
             .searchSourceBuilder(searchRequest.source())
             .build()
 
-        sdkClient.searchDataObjectAsync(sdkSearchRequest).whenComplete { response, throwable ->
+        pluginSdkClient.sdkClient.searchDataObjectAsync(sdkSearchRequest).whenComplete { response, throwable ->
             if (throwable != null) {
                 val cause = SdkClientUtils.unwrapAndConvertToException(throwable)
                 if (isIndexNotFoundException(cause)) {

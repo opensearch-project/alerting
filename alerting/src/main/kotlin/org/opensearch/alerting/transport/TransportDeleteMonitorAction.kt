@@ -20,7 +20,8 @@ import org.opensearch.alerting.service.DeleteMonitorService
 import org.opensearch.alerting.service.ExternalSchedulerService
 import org.opensearch.alerting.service.SchedulerRoutingResolver
 import org.opensearch.alerting.settings.AlertingSettings
-import org.opensearch.alerting.util.getDataObjectStashed
+import org.opensearch.alerting.util.PluginSdkClient
+import org.opensearch.alerting.util.await
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -41,7 +42,6 @@ import org.opensearch.core.action.ActionListener
 import org.opensearch.core.rest.RestStatus
 import org.opensearch.core.xcontent.NamedXContentRegistry
 import org.opensearch.remote.metadata.client.GetDataObjectRequest
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.tasks.Task
 import org.opensearch.transport.TransportService
 import org.opensearch.transport.client.Client
@@ -56,7 +56,7 @@ class TransportDeleteMonitorAction @Inject constructor(
     val clusterService: ClusterService,
     settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
-    val sdkClient: SdkClient
+    val pluginSdkClient: PluginSdkClient
 ) : HandledTransportAction<ActionRequest, DeleteMonitorResponse>(
     AlertingActions.DELETE_MONITOR_ACTION_NAME, transportService, actionFilters, ::DeleteMonitorRequest
 ),
@@ -186,7 +186,7 @@ class TransportDeleteMonitorAction @Inject constructor(
                 .build()
 
             try {
-                val response = sdkClient.getDataObjectStashed(getRequest, client.threadPool().threadContext)
+                val response = pluginSdkClient.sdkClient.getDataObjectAsync(getRequest).await()
                 val getResponse = response.getResponse()
                 if (getResponse == null || !getResponse.isExists) {
                     throw OpenSearchStatusException("Monitor with $monitorId is not found", RestStatus.NOT_FOUND)

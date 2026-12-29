@@ -1,0 +1,9 @@
+# Permissions of the alerting plugin subject in addition to its own system indices, which the security plugin grants.
+# The security plugin evaluates multi-get, multi-search, scroll and scroll clear as cluster permissions.
+cluster_permissions:
+  - "cluster:monitor/health"
+  - "indices:data/read/mget"
+  - "indices:data/read/msearch"
+  - "indices:data/read/scroll"
+  - "indices:data/read/scroll/clear"
+index_permissions: []

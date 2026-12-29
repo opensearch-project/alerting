@@ -13,6 +13,8 @@ import org.mockito.Mockito.verify
 import org.opensearch.action.support.ActionFilters
 import org.opensearch.alerting.AlertingPlugin.Companion.TENANT_ID_HEADER
 import org.opensearch.alerting.alertingPluginSettings
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -194,8 +196,8 @@ class TransportSearchMonitorActionTests : OpenSearchTestCase() {
             clusterService,
             Mockito.mock(ActionFilters::class.java),
             Mockito.mock(NamedWriteableRegistry::class.java),
-            sdkClient,
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            PluginSdkClient(sdkClient),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
     }
 }
