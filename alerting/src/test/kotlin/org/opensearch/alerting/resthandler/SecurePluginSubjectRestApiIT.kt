@@ -198,21 +198,19 @@ class SecurePluginSubjectRestApiIT : AlertingRestTestCase() {
         assertPluginSubjectRequest(since, "indices:data/read/search", COMMENTS_INDEX_PREFIX, docId = null)
     }
 
-    fun `test email account and email group search run as the plugin subject`() {
+    fun `test email account and email group search return the documents to the user`() {
         val emailAccount = createRandomEmailAccount(refresh = true)
         val emailGroup = createRandomEmailGroup(refresh = true)
 
         listOf(EMAIL_ACCOUNT_BASE_URI to emailAccount.id, EMAIL_GROUP_BASE_URI to emailGroup.id).forEach { (uri, id) ->
-            val since = Instant.now()
             val response = userClient!!.makeRequest(
                 "POST", "$uri/_search", emptyMap(), StringEntity("""{"query": {"ids": {"values": ["$id"]}}}""", ContentType.APPLICATION_JSON)
             )
             assertEquals(RestStatus.OK, response.restStatus())
             val hits = ((response.asMap()["hits"] as Map<*, *>)["total"] as Map<*, *>)["value"] as Number
-            // With resource sharing on, the security plugin filters a plugin subject search of the config index by the
-            // caller's sharing principals, and email accounts and email groups have none
-            assertEquals(if (isResourceSharingEnabled()) 0 else 1, hits.toInt())
-            assertPluginSubjectRequest(since, "indices:data/read/search", ScheduledJob.SCHEDULED_JOBS_INDEX, docId = null)
+            // These documents have no sharing information, so the search stays stashed and finds them with resource
+            // sharing on and off
+            assertEquals(1, hits.toInt())
         }
     }
 

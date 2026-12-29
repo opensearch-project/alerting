@@ -16,8 +16,10 @@ import org.opensearch.transport.client.Client
  * caller can see.
  *
  * The monitor count for `plugins.alerting.monitor.max_monitors` and the delegate lookup of a workflow need every
- * document. They use this search until the security plugin can search all documents of a plugin's own system index.
- * [listener] runs with the caller's context.
+ * document. The email account and email group searches use it too: their documents have no sharing information, so
+ * with resource sharing on a plugin subject search would return none of them to a user who is not an admin. These
+ * searches move to the security plugin's search of all documents of a plugin's own system index
+ * (`PluginSystemIndexSearch.searchAllDocuments`) when it is available. [listener] runs with the caller's context.
  */
 fun Client.searchAllScheduledJobs(request: SearchRequest, listener: ActionListener<SearchResponse>) {
     val threadContext = threadPool().threadContext

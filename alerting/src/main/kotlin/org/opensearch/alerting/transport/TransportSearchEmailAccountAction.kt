@@ -13,8 +13,8 @@ import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.alerting.action.SearchEmailAccountAction
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
-import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.DestinationType
+import org.opensearch.alerting.util.searchAllScheduledJobs
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -30,8 +30,7 @@ class TransportSearchEmailAccountAction @Inject constructor(
     val client: Client,
     actionFilters: ActionFilters,
     val clusterService: ClusterService,
-    settings: Settings,
-    val pluginClient: AlertingPluginClient
+    settings: Settings
 ) : HandledTransportAction<SearchRequest, SearchResponse>(
     SearchEmailAccountAction.NAME, transportService, actionFilters, ::SearchRequest
 ) {
@@ -70,7 +69,8 @@ class TransportSearchEmailAccountAction @Inject constructor(
             return
         }
 
-        pluginClient.search(
+        // Email accounts and email groups have no sharing information, so the search stays stashed
+        client.searchAllScheduledJobs(
             searchRequest,
             object : ActionListener<SearchResponse> {
                 override fun onResponse(response: SearchResponse) {

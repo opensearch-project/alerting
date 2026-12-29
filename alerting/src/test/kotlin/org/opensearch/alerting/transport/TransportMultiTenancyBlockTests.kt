@@ -345,7 +345,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test search email account blocked when multi-tenancy enabled`() {
         val action = TransportSearchEmailAccountAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings, Mockito.mock(AlertingPluginClient::class.java)
+            transportService, client, actionFilters, clusterService, multiTenancySettings
         )
         val request = SearchRequest()
         @Suppress("UNCHECKED_CAST")
@@ -371,7 +371,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test search email group blocked when multi-tenancy enabled`() {
         val action = TransportSearchEmailGroupAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings, Mockito.mock(AlertingPluginClient::class.java)
+            transportService, client, actionFilters, clusterService, multiTenancySettings
         )
         val request = SearchRequest()
         @Suppress("UNCHECKED_CAST")
