@@ -22,6 +22,7 @@ import org.opensearch.alerting.alerts.AlertIndices
 import org.opensearch.alerting.opensearchapi.addFilter
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.withCallerContext
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -221,10 +222,8 @@ class TransportGetWorkflowAlertsAction @Inject constructor(
             val rsc = ResourceSharingClientAccessor.getResourceSharingClient()
                 as org.opensearch.security.spi.resources.client.ResourceSharingClient
             // getAccessibleResourceIds resolves the caller from the authenticated-user header in
-            // ThreadContext, so it must run under the caller's context (restored here) rather than
-            // the stashed plugin context; otherwise it sees no user and returns no accessible workflows.
-            client.threadPool().threadContext.stashContext().use {
-                storedThreadContext?.restore()
+            // ThreadContext, so it must run under the caller's context, restored here
+            client.threadPool().threadContext.withCallerContext(storedThreadContext) {
                 rsc.getAccessibleResourceIds(
                     ResourceSharingUtils.WORKFLOW_RESOURCE_TYPE,
                     object : ActionListener<Set<String>> {

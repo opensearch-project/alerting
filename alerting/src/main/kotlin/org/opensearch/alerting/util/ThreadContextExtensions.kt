@@ -47,6 +47,18 @@ suspend fun <T> ThreadContext.suspendAsCaller(caller: ThreadContext.StoredContex
     suspendStashed({ caller?.restore() }, dispatch)
 
 /**
+ * Runs [block] with [caller], the context captured on the request thread, and then gives this thread its own context back.
+ *
+ * A plugin client call that [block] sends keeps the caller's persistent headers, which the security plugin reads to record
+ * the creator of a shared resource. [block] must send its request before it returns.
+ */
+fun <T> ThreadContext.withCallerContext(caller: ThreadContext.StoredContext?, block: () -> T): T =
+    newStoredContext(false).use {
+        caller?.restore()
+        block()
+    }
+
+/**
  * Runs a suspending [block] under a stashed context set up by [prepare].
  *
  * The stashed context is applied to each thread while it runs the block. A thread gets its own context back when the

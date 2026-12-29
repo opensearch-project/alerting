@@ -44,11 +44,12 @@ import org.opensearch.alerting.settings.AlertingSettings.Companion.MAX_ACTION_TH
 import org.opensearch.alerting.settings.AlertingSettings.Companion.MAX_TRIGGERS_PER_MONITOR
 import org.opensearch.alerting.settings.AlertingSettings.Companion.REQUEST_TIMEOUT
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.IndexUtils
-import org.opensearch.alerting.util.indexWithContext
 import org.opensearch.alerting.util.isADMonitor
 import org.opensearch.alerting.util.isQueryLevelMonitor
 import org.opensearch.alerting.util.use
+import org.opensearch.alerting.util.withCallerContext
 import org.opensearch.alerting.workflow.CompositeWorkflowRunner
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
@@ -102,6 +103,7 @@ class TransportIndexWorkflowAction @Inject constructor(
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
     val namedWriteableRegistry: NamedWriteableRegistry,
+    val pluginClient: AlertingPluginClient,
 ) : HandledTransportAction<ActionRequest, IndexWorkflowResponse>(
     AlertingActions.INDEX_WORKFLOW_ACTION_NAME, transportService, actionFilters, ::IndexWorkflowRequest
 ),
@@ -248,11 +250,9 @@ class TransportIndexWorkflowAction @Inject constructor(
                     client,
                     object : ActionListener<AcknowledgedResponse> {
                         override fun onResponse(response: AcknowledgedResponse) {
-                            client.threadPool().threadContext.stashContext().use {
-                                IndexWorkflowHandler(
-                                    client, actionListener, transformedRequest, user, tenantId, storedContext
-                                ).resolveUserAndStart()
-                            }
+                            IndexWorkflowHandler(
+                                client, actionListener, transformedRequest, user, tenantId, storedContext
+                            ).resolveUserAndStart()
                         }
 
                         override fun onFailure(e: Exception) {
@@ -315,7 +315,7 @@ class TransportIndexWorkflowAction @Inject constructor(
                                 val request = ClusterHealthRequest()
                                     .indices(SCHEDULED_JOBS_INDEX)
                                     .waitForYellowStatus()
-                                val response: ClusterHealthResponse = client.suspendUntil {
+                                val response: ClusterHealthResponse = pluginClient.suspendUntil {
                                     execute(ClusterHealthAction.INSTANCE, request, it)
                                 }
                                 if (response.isTimedOut) {
@@ -336,7 +336,7 @@ class TransportIndexWorkflowAction @Inject constructor(
             } else if (!IndexUtils.scheduledJobIndexUpdated) {
                 IndexUtils.updateIndexMapping(
                     SCHEDULED_JOBS_INDEX,
-                    ScheduledJobIndices.scheduledJobMappings(), clusterService.state(), client.admin().indices(),
+                    ScheduledJobIndices.scheduledJobMappings(), clusterService.state(), pluginClient.admin().indices(),
                     object : ActionListener<AcknowledgedResponse> {
                         override fun onResponse(response: AcknowledgedResponse) {
                             onUpdateMappingsResponse(response)
@@ -444,7 +444,7 @@ class TransportIndexWorkflowAction @Inject constructor(
 
             try {
                 // The caller's context reaches only this write, where the security plugin records the creator
-                val indexResponse: IndexResponse = client.indexWithContext(storedThreadContext, indexRequest)
+                val indexResponse: IndexResponse = indexWorkflowAsCaller(indexRequest)
                 val failureReasons = checkShardsFailure(indexResponse)
                 if (failureReasons != null) {
                     log.error("Failed to create workflow: $failureReasons")
@@ -506,7 +506,7 @@ class TransportIndexWorkflowAction @Inject constructor(
         private suspend fun updateWorkflow() {
             val getRequest = GetRequest(SCHEDULED_JOBS_INDEX, request.workflowId)
             try {
-                val getResponse: GetResponse = client.suspendUntil { client.get(getRequest, it) }
+                val getResponse: GetResponse = pluginClient.suspendUntil { get(getRequest, it) }
                 if (!getResponse.isExists) {
                     actionListener.onFailure(
                         AlertingException.wrap(
@@ -620,7 +620,7 @@ class TransportIndexWorkflowAction @Inject constructor(
                 .timeout(indexTimeout)
 
             try {
-                val indexResponse: IndexResponse = client.indexWithContext(storedThreadContext, indexRequest)
+                val indexResponse: IndexResponse = indexWorkflowAsCaller(indexRequest)
                 val failureReasons = checkShardsFailure(indexResponse)
                 if (failureReasons != null) {
                     actionListener.onFailure(
@@ -678,6 +678,11 @@ class TransportIndexWorkflowAction @Inject constructor(
             } catch (t: Exception) {
                 actionListener.onFailure(AlertingException.wrap(t))
             }
+        }
+
+        /** Writes the workflow as the plugin subject, with the caller's persistent headers in place for the share record. */
+        private suspend fun indexWorkflowAsCaller(indexRequest: IndexRequest): IndexResponse = pluginClient.suspendUntil { listener ->
+            client.threadPool().threadContext.withCallerContext(storedThreadContext) { index(indexRequest, listener) }
         }
 
         private fun checkShardsFailure(response: IndexResponse): String? {

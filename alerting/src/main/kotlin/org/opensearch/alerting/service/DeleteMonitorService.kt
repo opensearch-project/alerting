@@ -26,7 +26,6 @@ import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.util.ScheduledJobUtils.Companion.WORKFLOW_DELEGATE_PATH
 import org.opensearch.alerting.util.ScheduledJobUtils.Companion.WORKFLOW_MONITOR_PATH
 import org.opensearch.alerting.util.await
-import org.opensearch.alerting.util.deleteDataObjectStashed
 import org.opensearch.alerting.util.use
 import org.opensearch.commons.alerting.action.DeleteMonitorResponse
 import org.opensearch.commons.alerting.model.Monitor
@@ -57,15 +56,26 @@ object DeleteMonitorService :
     private lateinit var client: Client
     private lateinit var lockService: LockService
     private lateinit var sdkClient: SdkClient
+    private lateinit var pluginSdkClient: SdkClient
 
+    /**
+     * Sets the clients the service uses.
+     *
+     * @param client the node client
+     * @param lockService the lock service, built on the plugin client
+     * @param sdkClient the SdkClient that runs as the caller
+     * @param pluginSdkClient the SdkClient for alerting's system indices, which runs as the plugin subject
+     */
     fun initialize(
         client: Client,
         lockService: LockService,
-        sdkClient: SdkClient
+        sdkClient: SdkClient,
+        pluginSdkClient: SdkClient
     ) {
         DeleteMonitorService.client = client
         DeleteMonitorService.lockService = lockService
         DeleteMonitorService.sdkClient = sdkClient
+        DeleteMonitorService.pluginSdkClient = pluginSdkClient
     }
 
     /**
@@ -89,7 +99,7 @@ object DeleteMonitorService :
             .tenantId(tenantId)
             .refreshPolicy(refreshPolicy)
             .build()
-        val deleteResponse = sdkClient.deleteDataObjectStashed(deleteRequest, client.threadPool().threadContext)
+        val deleteResponse = pluginSdkClient.deleteDataObjectAsync(deleteRequest).await()
         return DeleteMonitorResponse(deleteResponse.id(), deleteResponse.deleteResponse().version)
     }
 
@@ -102,7 +112,7 @@ object DeleteMonitorService :
             .refreshPolicy(RefreshPolicy.IMMEDIATE)
             .build()
         try {
-            val deleteResponse = sdkClient.deleteDataObjectStashed(deleteRequest, client.threadPool().threadContext)
+            val deleteResponse = pluginSdkClient.deleteDataObjectAsync(deleteRequest).await()
             log.debug("Monitor metadata: ${deleteResponse.id()} deletion result: ${deleteResponse.status()}")
         } catch (e: Exception) {
             // we only log the error and don't fail the request because if monitor document has been deleted,
@@ -186,9 +196,7 @@ object DeleteMonitorService :
 
     private suspend fun deleteLock(monitor: Monitor) {
         client.suspendUntil<Client, Boolean> { listener ->
-            client.threadPool().threadContext.stashContext().use {
-                lockService.deleteLock(LockModel.generateLockId(monitor.id), listener)
-            }
+            lockService.deleteLock(LockModel.generateLockId(monitor.id), listener)
         }
     }
 

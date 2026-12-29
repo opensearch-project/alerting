@@ -12,6 +12,7 @@ import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse
 import org.opensearch.action.search.SearchRequest
 import org.opensearch.action.search.SearchResponse
 import org.opensearch.alerting.opensearchapi.suspendUntil
+import org.opensearch.alerting.util.searchAllScheduledJobs
 import org.opensearch.common.xcontent.LoggingDeprecationHandler
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.commons.alerting.model.Finding
@@ -112,7 +113,8 @@ class WorkflowService(
                 )
                 .indices(ScheduledJob.SCHEDULED_JOBS_INDEX)
 
-            val searchResponse: SearchResponse = client.suspendUntil { client.search(searchRequest, it) }
+            // A run loads every delegate, whoever triggered it
+            val searchResponse: SearchResponse = client.suspendUntil { client.searchAllScheduledJobs(searchRequest, it) }
             return parseMonitors(searchResponse)
         } catch (e: Exception) {
             log.error("Error getting monitors: ${e.message}", e)

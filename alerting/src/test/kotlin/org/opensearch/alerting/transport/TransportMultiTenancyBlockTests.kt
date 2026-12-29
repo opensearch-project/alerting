@@ -30,7 +30,10 @@ import org.opensearch.alerting.action.GetRemoteIndexesResponse
 import org.opensearch.alerting.alertingPluginSettings
 import org.opensearch.alerting.core.ScheduledJobIndices
 import org.opensearch.alerting.core.lock.LockService
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.alerting.util.DocLevelMonitorQueries
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -126,7 +129,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test get workflow blocked when multi-tenancy enabled`() {
         val action = TransportGetWorkflowAction(
-            transportService, client, actionFilters, xContentRegistry, clusterService, multiTenancySettings
+            transportService, client, actionFilters, xContentRegistry, clusterService, multiTenancySettings, Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetWorkflowRequest("test-id", RestRequest.Method.GET)
         @Suppress("UNCHECKED_CAST")
@@ -142,7 +145,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
             transportService, client, actionFilters,
             scheduledJobIndices,
             clusterService, multiTenancySettings, xContentRegistry,
-            Mockito.mock(NamedWriteableRegistry::class.java)
+            Mockito.mock(NamedWriteableRegistry::class.java),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = IndexWorkflowRequest(
             workflowId = "test-id",
@@ -224,7 +228,9 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
             docLevelMonitorQueries,
             clusterService, multiTenancySettings, xContentRegistry,
             Mockito.mock(NamedWriteableRegistry::class.java),
-            Mockito.mock(SdkClient::class.java)
+            Mockito.mock(AlertingPluginClient::class.java),
+            Mockito.mock(PluginSdkClient::class.java),
+            Mockito.mock(DataSourceClient::class.java)
         )
         val monitor = Monitor(
             name = "test", monitorType = Monitor.MonitorType.DOC_LEVEL_MONITOR.value,
@@ -252,7 +258,9 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
             docLevelMonitorQueries,
             clusterService, multiTenancySettings, xContentRegistry,
             Mockito.mock(NamedWriteableRegistry::class.java),
-            Mockito.mock(SdkClient::class.java)
+            Mockito.mock(AlertingPluginClient::class.java),
+            Mockito.mock(PluginSdkClient::class.java),
+            Mockito.mock(DataSourceClient::class.java)
         )
         val monitor = Monitor(
             name = "test", monitorType = Monitor.MonitorType.CLUSTER_METRICS_MONITOR.value,
@@ -280,7 +288,9 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
             docLevelMonitorQueries,
             clusterService, multiTenancySettings, xContentRegistry,
             Mockito.mock(NamedWriteableRegistry::class.java),
-            Mockito.mock(SdkClient::class.java)
+            Mockito.mock(AlertingPluginClient::class.java),
+            Mockito.mock(PluginSdkClient::class.java),
+            Mockito.mock(DataSourceClient::class.java)
         )
         val monitor = Monitor(
             name = "test", monitorType = Monitor.MonitorType.QUERY_LEVEL_MONITOR.value,
@@ -335,7 +345,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test search email account blocked when multi-tenancy enabled`() {
         val action = TransportSearchEmailAccountAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings
+            transportService, client, actionFilters, clusterService, multiTenancySettings, Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = SearchRequest()
         @Suppress("UNCHECKED_CAST")
@@ -348,7 +358,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test get email account blocked when multi-tenancy enabled`() {
         val action = TransportGetEmailAccountAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry
+            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry, Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetEmailAccountRequest("test-id", 1L, RestRequest.Method.GET, null)
         @Suppress("UNCHECKED_CAST")
@@ -361,7 +371,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test search email group blocked when multi-tenancy enabled`() {
         val action = TransportSearchEmailGroupAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings
+            transportService, client, actionFilters, clusterService, multiTenancySettings, Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = SearchRequest()
         @Suppress("UNCHECKED_CAST")
@@ -374,7 +384,7 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test get email group blocked when multi-tenancy enabled`() {
         val action = TransportGetEmailGroupAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry
+            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry, Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetEmailGroupRequest("test-id", 1L, RestRequest.Method.GET, null)
         @Suppress("UNCHECKED_CAST")
@@ -389,8 +399,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
         val action = TransportGetDestinationsAction(
             transportService, client, clusterService, actionFilters,
             multiTenancySettings, xContentRegistry,
-            Mockito.mock(SdkClient::class.java),
-            Mockito.mock(org.opensearch.alerting.util.PluginClient::class.java)
+            Mockito.mock(PluginSdkClient::class.java),
+            Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetDestinationsRequest(
             null, 1L, null,
@@ -411,7 +421,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
         val action = TransportAcknowledgeChainedAlertAction(
             transportService, client, clusterService, actionFilters,
             multiTenancySettings, xContentRegistry,
-            Mockito.mock(SdkClient::class.java)
+            Mockito.mock(AlertingPluginClient::class.java),
+            Mockito.mock(DataSourceClient::class.java)
         )
         val request = AcknowledgeChainedAlertRequest("test-wf-id", listOf("alert-1"))
         @Suppress("UNCHECKED_CAST")
@@ -427,7 +438,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
         val action = TransportGetFindingsSearchAction(
             transportService, client, clusterService, actionFilters,
             multiTenancySettings, xContentRegistry,
-            Mockito.mock(NamedWriteableRegistry::class.java)
+            Mockito.mock(NamedWriteableRegistry::class.java),
+            Mockito.mock(DataSourceClient::class.java)
         )
         val request = GetFindingsRequest(
             null, Table("asc", "timestamp", null, 20, 0, null),
@@ -466,7 +478,9 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
             docLevelMonitorQueries,
             clusterService, multiTenancySettings, xContentRegistry,
             Mockito.mock(NamedWriteableRegistry::class.java),
-            sdkClient
+            Mockito.mock(AlertingPluginClient::class.java),
+            PluginSdkClient(sdkClient),
+            Mockito.mock(DataSourceClient::class.java)
         )
         val monitor = Monitor(
             name = "test", monitorType = Monitor.MonitorType.QUERY_LEVEL_MONITOR.value,

@@ -13,8 +13,8 @@ import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.alerting.action.SearchEmailGroupAction
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.DestinationType
-import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -30,7 +30,8 @@ class TransportSearchEmailGroupAction @Inject constructor(
     val client: Client,
     actionFilters: ActionFilters,
     val clusterService: ClusterService,
-    settings: Settings
+    settings: Settings,
+    val pluginClient: AlertingPluginClient
 ) : HandledTransportAction<SearchRequest, SearchResponse>(
     SearchEmailGroupAction.NAME, transportService, actionFilters, ::SearchRequest
 ) {
@@ -69,19 +70,17 @@ class TransportSearchEmailGroupAction @Inject constructor(
             return
         }
 
-        client.threadPool().threadContext.stashContext().use {
-            client.search(
-                searchRequest,
-                object : ActionListener<SearchResponse> {
-                    override fun onResponse(response: SearchResponse) {
-                        actionListener.onResponse(response)
-                    }
-
-                    override fun onFailure(e: Exception) {
-                        actionListener.onFailure(e)
-                    }
+        pluginClient.search(
+            searchRequest,
+            object : ActionListener<SearchResponse> {
+                override fun onResponse(response: SearchResponse) {
+                    actionListener.onResponse(response)
                 }
-            )
-        }
+
+                override fun onFailure(e: Exception) {
+                    actionListener.onFailure(e)
+                }
+            }
+        )
     }
 }

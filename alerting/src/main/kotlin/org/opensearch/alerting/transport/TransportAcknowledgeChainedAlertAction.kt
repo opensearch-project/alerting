@@ -27,8 +27,9 @@ import org.opensearch.action.update.UpdateRequest
 import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.DataSourceClient
 import org.opensearch.alerting.util.ScheduledJobUtils
-import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -54,7 +55,6 @@ import org.opensearch.core.xcontent.NamedXContentRegistry
 import org.opensearch.core.xcontent.XContentParser
 import org.opensearch.core.xcontent.XContentParserUtils
 import org.opensearch.index.query.QueryBuilders
-import org.opensearch.remote.metadata.client.SdkClient
 import org.opensearch.search.builder.SearchSourceBuilder
 import org.opensearch.tasks.Task
 import org.opensearch.transport.TransportService
@@ -72,7 +72,8 @@ class TransportAcknowledgeChainedAlertAction @Inject constructor(
     actionFilters: ActionFilters,
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
-    val sdkClient: SdkClient,
+    val pluginClient: AlertingPluginClient,
+    val dataSourceClient: DataSourceClient,
 ) : HandledTransportAction<ActionRequest, AcknowledgeAlertResponse>(
     AlertingActions.ACKNOWLEDGE_CHAINED_ALERTS_ACTION_NAME,
     transportService,
@@ -108,36 +109,34 @@ class TransportAcknowledgeChainedAlertAction @Inject constructor(
         val request = AcknowledgeChainedAlertRequest as? AcknowledgeChainedAlertRequest
             ?: recreateObject(AcknowledgeChainedAlertRequest) { AcknowledgeChainedAlertRequest(it) }
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        client.threadPool().threadContext.stashContext().use {
-            scope.launch(TenantContext(tenantId)) {
-                try {
-                    val getResponse = getWorkflow(request.workflowId)
-                    if (getResponse.isExists == false) {
-                        actionListener.onFailure(
-                            AlertingException.wrap(
-                                ResourceNotFoundException(
-                                    String.format(
-                                        Locale.ROOT,
-                                        "No workflow found with id [%s]",
-                                        request.workflowId
-                                    )
+        scope.launch(TenantContext(tenantId)) {
+            try {
+                val getResponse = getWorkflow(request.workflowId)
+                if (getResponse.isExists == false) {
+                    actionListener.onFailure(
+                        AlertingException.wrap(
+                            ResourceNotFoundException(
+                                String.format(
+                                    Locale.ROOT,
+                                    "No workflow found with id [%s]",
+                                    request.workflowId
                                 )
                             )
                         )
-                    } else {
-                        val workflow = ScheduledJobUtils.parseWorkflowFromScheduledJobDocSource(xContentRegistry, getResponse)
-                        AcknowledgeHandler(client, actionListener, request).start(workflow = workflow)
-                    }
-                } catch (e: Exception) {
-                    log.error("Failed to acknowledge chained alerts from request $request", e)
-                    actionListener.onFailure(AlertingException.wrap(e))
+                    )
+                } else {
+                    val workflow = ScheduledJobUtils.parseWorkflowFromScheduledJobDocSource(xContentRegistry, getResponse)
+                    AcknowledgeHandler(client, actionListener, request).start(workflow = workflow)
                 }
+            } catch (e: Exception) {
+                log.error("Failed to acknowledge chained alerts from request $request", e)
+                actionListener.onFailure(AlertingException.wrap(e))
             }
         }
     }
 
     private suspend fun getWorkflow(workflowId: String): GetResponse {
-        return client.suspendUntil { client.get(GetRequest(ScheduledJob.SCHEDULED_JOBS_INDEX, workflowId), it) }
+        return pluginClient.suspendUntil { get(GetRequest(ScheduledJob.SCHEDULED_JOBS_INDEX, workflowId), it) }
     }
 
     inner class AcknowledgeHandler(
@@ -176,7 +175,7 @@ class TransportAcknowledgeChainedAlertAction @Inject constructor(
                             .size(request.alertIds.size)
                     )
 
-                val searchResponse: SearchResponse = client.suspendUntil { client.search(searchRequest, it) }
+                val searchResponse: SearchResponse = dataSourceClient.execute(dataSources.alertsIndex) { search(searchRequest, it) }
                 onSearchResponse(searchResponse, workflow, dataSources)
             } catch (t: Exception) {
                 log.error("Failed to acknowledge chained alert ${request.alertIds} for workflow ${request.workflowId}", t)
@@ -185,7 +184,7 @@ class TransportAcknowledgeChainedAlertAction @Inject constructor(
         }
 
         private suspend fun getDataSources(monitorId: String): DataSources {
-            val getResponse: GetResponse = client.suspendUntil { client.get(GetRequest(ScheduledJob.SCHEDULED_JOBS_INDEX, monitorId), it) }
+            val getResponse: GetResponse = pluginClient.suspendUntil { get(GetRequest(ScheduledJob.SCHEDULED_JOBS_INDEX, monitorId), it) }
             return ScheduledJobUtils.parseMonitorFromScheduledJobDocSource(xContentRegistry, getResponse).dataSources
         }
 
@@ -235,13 +234,13 @@ class TransportAcknowledgeChainedAlertAction @Inject constructor(
 
             try {
                 val updateResponse: BulkResponse? = if (updateRequests.isNotEmpty()) {
-                    client.suspendUntil {
-                        client.bulk(BulkRequest().add(updateRequests).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE), it)
+                    dataSourceClient.execute(dataSources.alertsIndex) {
+                        bulk(BulkRequest().add(updateRequests).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE), it)
                     }
                 } else null
                 val copyResponse: BulkResponse? = if (copyRequests.isNotEmpty()) {
-                    client.suspendUntil {
-                        client.bulk(BulkRequest().add(copyRequests).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE), it)
+                    dataSourceClient.execute(alertsHistoryIndex.orEmpty()) {
+                        bulk(BulkRequest().add(copyRequests).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE), it)
                     }
                 } else null
                 onBulkResponse(updateResponse, copyResponse, dataSources)
@@ -288,8 +287,8 @@ class TransportAcknowledgeChainedAlertAction @Inject constructor(
 
             if (deleteRequests.isNotEmpty()) {
                 try {
-                    val deleteResponse: BulkResponse = client.suspendUntil {
-                        client.bulk(BulkRequest().add(deleteRequests).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE), it)
+                    val deleteResponse: BulkResponse = dataSourceClient.execute(dataSources.alertsIndex) {
+                        bulk(BulkRequest().add(deleteRequests).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE), it)
                     }
                     deleteResponse.items.forEach { item ->
                         missing.remove(item.id)

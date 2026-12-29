@@ -17,8 +17,8 @@ import org.opensearch.alerting.action.GetEmailAccountResponse
 import org.opensearch.alerting.model.destination.email.EmailAccount
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.settings.DestinationSettings.Companion.ALLOW_LIST
+import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.DestinationType
-import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -42,7 +42,8 @@ class TransportGetEmailAccountAction @Inject constructor(
     actionFilters: ActionFilters,
     val clusterService: ClusterService,
     settings: Settings,
-    val xContentRegistry: NamedXContentRegistry
+    val xContentRegistry: NamedXContentRegistry,
+    val pluginClient: AlertingPluginClient
 ) : HandledTransportAction<GetEmailAccountRequest, GetEmailAccountResponse>(
     GetEmailAccountAction.NAME, transportService, actionFilters, ::GetEmailAccountRequest
 ) {
@@ -88,43 +89,41 @@ class TransportGetEmailAccountAction @Inject constructor(
         val getRequest = GetRequest(SCHEDULED_JOBS_INDEX, getEmailAccountRequest.emailAccountID)
             .version(getEmailAccountRequest.version)
             .fetchSourceContext(getEmailAccountRequest.srcContext)
-        client.threadPool().threadContext.stashContext().use {
-            client.get(
-                getRequest,
-                object : ActionListener<GetResponse> {
-                    override fun onResponse(response: GetResponse) {
-                        if (!response.isExists) {
-                            actionListener.onFailure(
-                                AlertingException.wrap(
-                                    OpenSearchStatusException("Email Account not found.", RestStatus.NOT_FOUND)
-                                )
-                            )
-                            return
-                        }
-
-                        var emailAccount: EmailAccount? = null
-                        if (!response.isSourceEmpty) {
-                            XContentHelper.createParser(
-                                xContentRegistry, LoggingDeprecationHandler.INSTANCE,
-                                response.sourceAsBytesRef, XContentType.JSON
-                            ).use { xcp ->
-                                emailAccount = EmailAccount.parseWithType(xcp, response.id, response.version)
-                            }
-                        }
-
-                        actionListener.onResponse(
-                            GetEmailAccountResponse(
-                                response.id, response.version, response.seqNo, response.primaryTerm,
-                                RestStatus.OK, emailAccount
+        pluginClient.get(
+            getRequest,
+            object : ActionListener<GetResponse> {
+                override fun onResponse(response: GetResponse) {
+                    if (!response.isExists) {
+                        actionListener.onFailure(
+                            AlertingException.wrap(
+                                OpenSearchStatusException("Email Account not found.", RestStatus.NOT_FOUND)
                             )
                         )
+                        return
                     }
 
-                    override fun onFailure(e: Exception) {
-                        actionListener.onFailure(e)
+                    var emailAccount: EmailAccount? = null
+                    if (!response.isSourceEmpty) {
+                        XContentHelper.createParser(
+                            xContentRegistry, LoggingDeprecationHandler.INSTANCE,
+                            response.sourceAsBytesRef, XContentType.JSON
+                        ).use { xcp ->
+                            emailAccount = EmailAccount.parseWithType(xcp, response.id, response.version)
+                        }
                     }
+
+                    actionListener.onResponse(
+                        GetEmailAccountResponse(
+                            response.id, response.version, response.seqNo, response.primaryTerm,
+                            RestStatus.OK, emailAccount
+                        )
+                    )
                 }
-            )
-        }
+
+                override fun onFailure(e: Exception) {
+                    actionListener.onFailure(e)
+                }
+            }
+        )
     }
 }

@@ -18,6 +18,8 @@ import org.opensearch.action.support.ActionFilters
 import org.opensearch.alerting.AlertingPlugin.Companion.TENANT_ID_HEADER
 import org.opensearch.alerting.alertingPluginSettings
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.AlertingPluginClient
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -48,6 +50,7 @@ class TransportGetMonitorActionTests : OpenSearchTestCase() {
 
     private lateinit var client: Client
     private lateinit var sdkClient: SdkClient
+    private val pluginClient: AlertingPluginClient = Mockito.mock(AlertingPluginClient::class.java)
     private lateinit var transportService: TransportService
     private lateinit var actionFilters: ActionFilters
     private lateinit var xContentRegistry: NamedXContentRegistry
@@ -150,21 +153,25 @@ class TransportGetMonitorActionTests : OpenSearchTestCase() {
         val action = createAction(settings)
         // Invoke the private getAssociatedWorkflows method via reflection
         val method = action.javaClass.getDeclaredMethod(
-            "getAssociatedWorkflows", String::class.java, kotlin.coroutines.Continuation::class.java
+            "getAssociatedWorkflows",
+            String::class.java,
+            ThreadContext.StoredContext::class.java,
+            kotlin.coroutines.Continuation::class.java
         )
         method.isAccessible = true
 
         // Use runBlocking to call the suspend function
         val result = kotlinx.coroutines.runBlocking {
             kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<List<*>> { cont ->
-                method.invoke(action, "test-monitor-id", cont)
+                method.invoke(action, "test-monitor-id", ThreadContext(Settings.EMPTY).newStoredContext(false), cont)
             }
         }
 
         // Should return empty list without searching
         assertTrue(result.isEmpty())
-        // client.search should never be called
+        // neither client may search
         verify(client, never()).search(any(SearchRequest::class.java), any())
+        verify(pluginClient, never()).search(any(SearchRequest::class.java), any())
     }
 
     fun `test resource sharing client set skips backend role validation`() {
@@ -231,7 +238,8 @@ class TransportGetMonitorActionTests : OpenSearchTestCase() {
         whenever(clusterService.clusterSettings).thenReturn(clusterSettings)
 
         return TransportGetMonitorAction(
-            transportService, client, actionFilters, xContentRegistry, clusterService, settings, sdkClient
+            transportService, client, actionFilters, xContentRegistry, clusterService, settings,
+            pluginClient, PluginSdkClient(sdkClient)
         )
     }
 }

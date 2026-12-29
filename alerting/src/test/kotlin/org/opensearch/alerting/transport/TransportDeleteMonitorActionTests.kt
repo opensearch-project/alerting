@@ -17,6 +17,7 @@ import org.opensearch.action.support.ActionFilters
 import org.opensearch.alerting.AlertingPlugin.Companion.TENANT_ID_HEADER
 import org.opensearch.alerting.alertingPluginSettings
 import org.opensearch.alerting.service.ExternalSchedulerService
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.settings.ClusterSettings
 import org.opensearch.common.settings.Setting
@@ -139,7 +140,7 @@ class TransportDeleteMonitorActionTests : OpenSearchTestCase() {
             clusterService,
             settings,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient
+            PluginSdkClient(sdkClient)
         )
         // Action should construct without error — settings consumers wired correctly
         assertNotNull(action)
@@ -234,7 +235,7 @@ class TransportDeleteMonitorActionTests : OpenSearchTestCase() {
             clusterService,
             settings,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient
+            PluginSdkClient(sdkClient)
         )
         assertNotNull(action)
     }
@@ -262,7 +263,7 @@ class TransportDeleteMonitorActionTests : OpenSearchTestCase() {
             clusterService,
             Settings.EMPTY,
             Mockito.mock(NamedXContentRegistry::class.java),
-            sdkClient
+            PluginSdkClient(sdkClient)
         )
     }
 }

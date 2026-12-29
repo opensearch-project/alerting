@@ -17,8 +17,8 @@ import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.ResourceSharingUtils
 import org.opensearch.alerting.settings.AlertingSettings
+import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.await
-import org.opensearch.alerting.util.getDataObjectStashed
 import org.opensearch.alerting.util.use
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
@@ -70,7 +70,8 @@ class TransportAcknowledgeAlertAction @Inject constructor(
     val settings: Settings,
     val xContentRegistry: NamedXContentRegistry,
     val transportGetMonitorAction: TransportGetMonitorAction,
-    val sdkClient: SdkClient
+    val sdkClient: SdkClient,
+    val pluginSdkClient: PluginSdkClient
 ) : HandledTransportAction<ActionRequest, AcknowledgeAlertResponse>(
     AlertingActions.ACKNOWLEDGE_ALERTS_ACTION_NAME, transportService, actionFilters, ::AcknowledgeAlertRequest
 ),
@@ -102,46 +103,44 @@ class TransportAcknowledgeAlertAction @Inject constructor(
         }
 
         val tenantId = client.threadPool().threadContext.getHeader(AlertingPlugin.TENANT_ID_HEADER)
-        client.threadPool().threadContext.stashContext().use {
-            scope.launch(TenantContext(tenantId)) {
-                try {
-                    val monitor = getMonitor(request.monitorId)
-                    if (monitor == null) {
-                        actionListener.onFailure(
-                            AlertingException.wrap(
-                                ResourceNotFoundException(
-                                    String.format(
-                                        Locale.ROOT,
-                                        "No monitor found with id [%s]",
-                                        request.monitorId
-                                    )
+        scope.launch(TenantContext(tenantId)) {
+            try {
+                val monitor = getMonitor(request.monitorId)
+                if (monitor == null) {
+                    actionListener.onFailure(
+                        AlertingException.wrap(
+                            ResourceNotFoundException(
+                                String.format(
+                                    Locale.ROOT,
+                                    "No monitor found with id [%s]",
+                                    request.monitorId
                                 )
                             )
                         )
-                        return@launch
-                    }
-
-                    // when resource sharing is enabled, security plugin gates access at the index layer
-                    val canAccess = useRsc ||
-                        user == null ||
-                        !doFilterForUser(user) ||
-                        checkUserPermissionsWithResource(user, monitor.user, actionListener, "monitor", request.monitorId)
-
-                    if (canAccess) {
-                        AcknowledgeHandler(client, actionListener, request).start(monitor)
-                    } else {
-                        actionListener.onFailure(
-                            AlertingException(
-                                "Not allowed to acknowledge alerts for this monitor",
-                                RestStatus.FORBIDDEN,
-                                IllegalStateException()
-                            )
-                        )
-                    }
-                } catch (e: Exception) {
-                    log.error("Failed to launch acknowledge handler", e)
-                    actionListener.onFailure(e)
+                    )
+                    return@launch
                 }
+
+                // when resource sharing is enabled, security plugin gates access at the index layer
+                val canAccess = useRsc ||
+                    user == null ||
+                    !doFilterForUser(user) ||
+                    checkUserPermissionsWithResource(user, monitor.user, actionListener, "monitor", request.monitorId)
+
+                if (canAccess) {
+                    AcknowledgeHandler(client, actionListener, request).start(monitor)
+                } else {
+                    actionListener.onFailure(
+                        AlertingException(
+                            "Not allowed to acknowledge alerts for this monitor",
+                            RestStatus.FORBIDDEN,
+                            IllegalStateException()
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                log.error("Failed to launch acknowledge handler", e)
+                actionListener.onFailure(e)
             }
         }
     }
@@ -153,7 +152,7 @@ class TransportAcknowledgeAlertAction @Inject constructor(
             .id(monitorId)
             .tenantId(tenantId)
             .build()
-        val response = sdkClient.getDataObjectStashed(getRequest, client.threadPool().threadContext)
+        val response = pluginSdkClient.sdkClient.getDataObjectAsync(getRequest).await()
         val getResponse = response.getResponse()
         if (getResponse == null || !getResponse.isExists) {
             return null

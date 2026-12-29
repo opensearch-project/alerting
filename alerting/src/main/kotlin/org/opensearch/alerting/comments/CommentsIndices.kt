@@ -163,16 +163,22 @@ class CommentsIndices(
         return clusterService.state().metadata.hasAlias(COMMENTS_HISTORY_WRITE_INDEX)
     }
 
-    suspend fun createOrUpdateInitialCommentsHistoryIndex() {
+    /**
+     * Creates the comments history index and its write alias, or updates the mapping of the index behind the alias.
+     *
+     * @param indexClient the client that creates or updates the index, normally the plugin client
+     */
+    suspend fun createOrUpdateInitialCommentsHistoryIndex(indexClient: Client) {
         if (!isCommentsHistoryInitialized()) {
-            commentsHistoryIndexInitialized = createIndex(COMMENTS_HISTORY_INDEX_PATTERN, commentsMapping(), COMMENTS_HISTORY_WRITE_INDEX)
+            commentsHistoryIndexInitialized =
+                createIndex(indexClient, COMMENTS_HISTORY_INDEX_PATTERN, commentsMapping(), COMMENTS_HISTORY_WRITE_INDEX)
             if (commentsHistoryIndexInitialized)
                 IndexUtils.lastUpdatedCommentsHistoryIndex = IndexUtils.getIndexNameWithAlias(
                     clusterService.state(),
                     COMMENTS_HISTORY_WRITE_INDEX
                 )
         } else {
-            updateIndexMapping(COMMENTS_HISTORY_WRITE_INDEX, commentsMapping(), true)
+            updateIndexMapping(indexClient, COMMENTS_HISTORY_WRITE_INDEX, commentsMapping(), true)
         }
         commentsHistoryIndexInitialized
     }
@@ -288,11 +294,11 @@ class CommentsIndices(
         }
     }
 
-    private suspend fun createIndex(index: String, schemaMapping: String, alias: String? = null): Boolean {
+    private suspend fun createIndex(indexClient: Client, index: String, schemaMapping: String, alias: String? = null): Boolean {
         // This should be a fast check of local cluster state. Should be exceedingly rare that the local cluster
         // state does not contain the index and multiple nodes concurrently try to create the index.
         // If it does happen that error is handled we catch the ResourceAlreadyExistsException
-        val existsResponse: IndicesExistsResponse = client.admin().indices().suspendUntil {
+        val existsResponse: IndicesExistsResponse = indexClient.admin().indices().suspendUntil {
             exists(IndicesExistsRequest(index).local(true), it)
         }
         if (existsResponse.isExists) return true
@@ -304,7 +310,7 @@ class CommentsIndices(
 
         if (alias != null) request.alias(Alias(alias))
         return try {
-            val createIndexResponse: CreateIndexResponse = client.admin().indices().suspendUntil { create(request, it) }
+            val createIndexResponse: CreateIndexResponse = indexClient.admin().indices().suspendUntil { create(request, it) }
             createIndexResponse.isAcknowledged
         } catch (t: Exception) {
             if (ExceptionsHelper.unwrapCause(t) is ResourceAlreadyExistsException) {
@@ -315,7 +321,7 @@ class CommentsIndices(
         }
     }
 
-    private suspend fun updateIndexMapping(index: String, mapping: String, alias: Boolean = false) {
+    private suspend fun updateIndexMapping(indexClient: Client, index: String, mapping: String, alias: Boolean = false) {
         val clusterState = clusterService.state()
         var targetIndex = index
         if (alias) {
@@ -329,7 +335,7 @@ class CommentsIndices(
 
         val putMappingRequest: PutMappingRequest = PutMappingRequest(targetIndex)
             .source(mapping, XContentType.JSON)
-        val updateResponse: AcknowledgedResponse = client.admin().indices().suspendUntil { putMapping(putMappingRequest, it) }
+        val updateResponse: AcknowledgedResponse = indexClient.admin().indices().suspendUntil { putMapping(putMappingRequest, it) }
         if (updateResponse.isAcknowledged) {
             logger.info("Index mapping of $targetIndex is updated")
             setIndexUpdateFlag(index, targetIndex)
