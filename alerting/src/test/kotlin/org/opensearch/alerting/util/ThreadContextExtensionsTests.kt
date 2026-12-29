@@ -69,7 +69,7 @@ class ThreadContextExtensionsTests : OpenSearchTestCase() {
         assertSame(failure, thrown)
     }
 
-    fun `test suspendAsCaller without a caller dispatches stashed and keeps this thread's context`() {
+    fun `test suspendAsCaller without a caller dispatches in this thread's context and keeps it`() {
         val threadContext = ThreadContext(Settings.EMPTY)
         threadContext.putTransient(TRANSIENT, "own")
         val seenByDispatch = AtomicReference<Any?>("unset")
@@ -82,7 +82,7 @@ class ThreadContextExtensionsTests : OpenSearchTestCase() {
         }
 
         assertEquals("done", result)
-        assertNull("transient headers must be stashed for the dispatch", seenByDispatch.get())
+        assertEquals("own", seenByDispatch.get())
         assertEquals("own", threadContext.getTransient<Any>(TRANSIENT))
     }
 

@@ -48,8 +48,7 @@ import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.IndexUtils
 import org.opensearch.alerting.util.isADMonitor
 import org.opensearch.alerting.util.isQueryLevelMonitor
-import org.opensearch.alerting.util.use
-import org.opensearch.alerting.util.withCallerContext
+import org.opensearch.alerting.util.suspendAsCaller
 import org.opensearch.alerting.workflow.CompositeWorkflowRunner
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
@@ -681,9 +680,8 @@ class TransportIndexWorkflowAction @Inject constructor(
         }
 
         /** Writes the workflow as the plugin subject, with the caller's persistent headers in place for the share record. */
-        private suspend fun indexWorkflowAsCaller(indexRequest: IndexRequest): IndexResponse = pluginClient.suspendUntil { listener ->
-            client.threadPool().threadContext.withCallerContext(storedThreadContext) { index(indexRequest, listener) }
-        }
+        private suspend fun indexWorkflowAsCaller(indexRequest: IndexRequest): IndexResponse =
+            client.threadPool().threadContext.suspendAsCaller(storedThreadContext) { pluginClient.index(indexRequest, it) }
 
         private fun checkShardsFailure(response: IndexResponse): String? {
             val failureReasons = StringBuilder()

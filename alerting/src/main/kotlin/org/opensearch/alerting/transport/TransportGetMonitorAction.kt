@@ -18,13 +18,12 @@ import org.opensearch.action.support.ActionFilters
 import org.opensearch.action.support.HandledTransportAction
 import org.opensearch.alerting.AlertingPlugin
 import org.opensearch.alerting.ResourceSharingUtils
-import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.alerting.settings.AlertingSettings
 import org.opensearch.alerting.util.AlertingPluginClient
 import org.opensearch.alerting.util.PluginSdkClient
 import org.opensearch.alerting.util.ScheduledJobUtils.Companion.WORKFLOW_DELEGATE_PATH
 import org.opensearch.alerting.util.ScheduledJobUtils.Companion.WORKFLOW_MONITOR_PATH
-import org.opensearch.alerting.util.withCallerContext
+import org.opensearch.alerting.util.suspendAsCaller
 import org.opensearch.cluster.service.ClusterService
 import org.opensearch.common.inject.Inject
 import org.opensearch.common.settings.Settings
@@ -191,9 +190,8 @@ class TransportGetMonitorAction @Inject constructor(
                 .indices(ScheduledJob.SCHEDULED_JOBS_INDEX)
                 .source(SearchSourceBuilder().query(queryBuilder).fetchField("_id"))
             // With resource sharing on, the security plugin keeps the workflows that the caller cannot see out of the hits
-            val response: SearchResponse = pluginClient.suspendUntil {
-                client.threadPool().threadContext.withCallerContext(callerContext) { search(searchRequest, it) }
-            }
+            val response: SearchResponse =
+                client.threadPool().threadContext.suspendAsCaller(callerContext) { pluginClient.search(searchRequest, it) }
 
             for (hit in response.hits) {
                 XContentType.JSON.xContent().createParser(

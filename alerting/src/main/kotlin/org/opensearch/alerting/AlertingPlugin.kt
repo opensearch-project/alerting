@@ -178,9 +178,6 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
     SearchPlugin, SystemIndexPlugin, IdentityAwarePlugin, RestoreListenerPlugin, PercolatorPluginExt() {
 
     private var pluginClient: AlertingPluginClient? = null
-
-    /** The subject that core assigns to this plugin. */
-    private var pluginSubject: PluginSubject? = null
     private lateinit var writeAliasRepair: WriteAliasRepair
 
     override fun getContextAllowlists(): Map<ScriptContext<*>, List<Allowlist>> {
@@ -458,7 +455,6 @@ internal class AlertingPlugin : PainlessExtension, ActionPlugin, ScriptPlugin, R
     }
 
     override fun assignSubject(pluginSubject: PluginSubject) {
-        this.pluginSubject = pluginSubject
         pluginClient?.setSubject(pluginSubject)
     }
 
