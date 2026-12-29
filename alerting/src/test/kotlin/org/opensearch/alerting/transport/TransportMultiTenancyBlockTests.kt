@@ -129,7 +129,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test get workflow blocked when multi-tenancy enabled`() {
         val action = TransportGetWorkflowAction(
-            transportService, client, actionFilters, xContentRegistry, clusterService, multiTenancySettings, Mockito.mock(AlertingPluginClient::class.java)
+            transportService, client, actionFilters, xContentRegistry, clusterService, multiTenancySettings,
+            Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetWorkflowRequest("test-id", RestRequest.Method.GET)
         @Suppress("UNCHECKED_CAST")
@@ -358,7 +359,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test get email account blocked when multi-tenancy enabled`() {
         val action = TransportGetEmailAccountAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry, Mockito.mock(AlertingPluginClient::class.java)
+            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry,
+            Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetEmailAccountRequest("test-id", 1L, RestRequest.Method.GET, null)
         @Suppress("UNCHECKED_CAST")
@@ -384,7 +386,8 @@ class TransportMultiTenancyBlockTests : OpenSearchTestCase() {
 
     fun `test get email group blocked when multi-tenancy enabled`() {
         val action = TransportGetEmailGroupAction(
-            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry, Mockito.mock(AlertingPluginClient::class.java)
+            transportService, client, actionFilters, clusterService, multiTenancySettings, xContentRegistry,
+            Mockito.mock(AlertingPluginClient::class.java)
         )
         val request = GetEmailGroupRequest("test-id", 1L, RestRequest.Method.GET, null)
         @Suppress("UNCHECKED_CAST")

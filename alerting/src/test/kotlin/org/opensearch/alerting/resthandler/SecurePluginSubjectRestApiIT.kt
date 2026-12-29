@@ -204,7 +204,10 @@ class SecurePluginSubjectRestApiIT : AlertingRestTestCase() {
 
         listOf(EMAIL_ACCOUNT_BASE_URI to emailAccount.id, EMAIL_GROUP_BASE_URI to emailGroup.id).forEach { (uri, id) ->
             val response = userClient!!.makeRequest(
-                "POST", "$uri/_search", emptyMap(), StringEntity("""{"query": {"ids": {"values": ["$id"]}}}""", ContentType.APPLICATION_JSON)
+                "POST",
+                "$uri/_search",
+                emptyMap(),
+                StringEntity("""{"query": {"ids": {"values": ["$id"]}}}""", ContentType.APPLICATION_JSON)
             )
             assertEquals(RestStatus.OK, response.restStatus())
             val hits = ((response.asMap()["hits"] as Map<*, *>)["total"] as Map<*, *>)["value"] as Number
