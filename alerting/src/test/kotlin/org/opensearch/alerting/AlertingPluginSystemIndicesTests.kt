@@ -6,6 +6,7 @@
 package org.opensearch.alerting
 
 import org.apache.lucene.util.automaton.Operations
+import org.opensearch.alerting.cleanup.AlertCleanupService
 import org.opensearch.alerting.core.lock.LockService
 import org.opensearch.common.regex.Regex
 import org.opensearch.common.settings.Settings
@@ -28,6 +29,12 @@ class AlertingPluginSystemIndicesTests : OpenSearchTestCase() {
         assertSingleDescriptorFor(LockService.LOCK_INDEX_NAME)
         // the lock descriptor is an exact name, so it must not pull in names that only start with it
         assertTrue(descriptors.none { it.matchesIndexPattern("${LockService.LOCK_INDEX_NAME}-000001") })
+    }
+
+    fun `test alert cleanup task index is a system index`() {
+        // Task documents name the indices a drain reads and writes, so a user who could edit them could redirect a drain
+        // or cancel a pending cleanup.
+        assertSingleDescriptorFor(AlertCleanupService.CLEANUP_TASK_INDEX)
     }
 
     fun `test query indices that a caller names in data sources are not covered`() {

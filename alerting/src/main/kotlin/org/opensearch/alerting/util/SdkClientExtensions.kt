@@ -9,6 +9,7 @@ import org.opensearch.action.index.IndexRequest
 import org.opensearch.action.index.IndexResponse
 import org.opensearch.alerting.opensearchapi.suspendUntil
 import org.opensearch.common.util.concurrent.ThreadContext
+import org.opensearch.core.action.ActionListener
 import org.opensearch.remote.metadata.client.DeleteDataObjectRequest
 import org.opensearch.remote.metadata.client.DeleteDataObjectResponse
 import org.opensearch.remote.metadata.client.GetDataObjectRequest
@@ -78,3 +79,13 @@ suspend fun Client.indexWithContext(stored: ThreadContext.StoredContext, request
         }
     }
 }
+
+/**
+ * Dispatches a [Client] call through [suspendStashed], so the request runs as the plugin.
+ *
+ * For work on the plugin's own indices that may be reached from a user's request, such as the alert cleanup, which is
+ * recorded by the post-index hook in the indexing request's context and drained from a coroutine whose thread context
+ * is arbitrary.
+ */
+suspend fun <T> Client.suspendUntilStashed(block: Client.(ActionListener<T>) -> Unit): T =
+    threadPool().threadContext.suspendStashed { listener -> block(listener) }
